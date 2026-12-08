@@ -145,30 +145,31 @@ func runSecurityHardeningDomainScenarios() throws {
     check(xpcServerSrc.contains("try Data(contentsOf: NativeChargeLimit.powerdPoliciesURL)"),
           "纵深-5", "`try Data(...)` 原样（load 内部自捕获失败——读失败 detectorError 形态照常入缓存）")
 
-    // ---- ③ B5-4：daemon.log 自写统一 0640 源钉（方案 §2.4 场景段）----
-    let topoffExtSrc = source("Sources/cellar-daemon/DaemonCore+Topoff.swift")
+    // ---- ③ B5-4：daemon.log 自写统一 0640 源钉（方案 §2.4 场景段；0.23.26：自写段
+    // 迁 DaemonCore+Log.swift，源钉随迁——写法/权限/轮转零语义变化）----
+    let logSrc = source("Sources/cellar-daemon/DaemonCore+Log.swift")
 
     // 纵深-6：persistLog 双写 + 串行锁——stderr 保留（主路径永不失效）+
     // writeDaemonLog 第二落点；static NSLock 串行化（DaemonCore 主锁 ~40 调用点
     // + watchdog 独立队列遗言例外）；失败一次性告警标记防刷屏。
-    check(topoffExtSrc.contains(#"FileHandle.standardError.write(Data((message + "\n").utf8))"#)
-            && topoffExtSrc.contains("writeDaemonLog(message)"),
+    check(logSrc.contains(#"FileHandle.standardError.write(Data((message + "\n").utf8))"#)
+            && logSrc.contains("writeDaemonLog(message)"),
           "纵深-6", "persistLog 双写（stderr 保留 + writeDaemonLog 自写）在位")
-    check(topoffExtSrc.contains("private static let logLock = NSLock()")
-            && topoffExtSrc.contains("logLock.lock()")
-            && topoffExtSrc.contains("defer { logLock.unlock() }"),
+    check(logSrc.contains("private static let logLock = NSLock()")
+            && logSrc.contains("logLock.lock()")
+            && logSrc.contains("defer { logLock.unlock() }"),
           "纵深-6", "writeDaemonLog 自带 static NSLock 全程串行（watchdog 并发例外收口）")
-    check(topoffExtSrc.contains("daemonLogFailureAnnounced"),
+    check(logSrc.contains("daemonLogFailureAnnounced"),
           "纵深-6", "失败一次性告警标记在位（daemonLogFailureAnnounced 防刷屏）")
 
     // 纵深-7：目录防护先行（防新增 CWE-59/61 root 写原语）——verifyRootOwnedDirectory
     // 恰好两处判定（既有目录直接判 + createDirectory 后复核一次，单调用窗闭窗）+
     // root 上下文建档归一化 root:wheel 0755。
-    check(topoffExtSrc.components(separatedBy: "verifyRootOwnedDirectory(path: daemonLogDirectory)").count - 1 == 2,
+    check(logSrc.components(separatedBy: "verifyRootOwnedDirectory(path: daemonLogDirectory)").count - 1 == 2,
           "纵深-7", "目录防护判定恰好两处（既有目录判 + create 后复核——P3-b 单调用窗闭窗）")
-    check(topoffExtSrc.contains("atPath: daemonLogDirectory, withIntermediateDirectories: true")
-            && topoffExtSrc.contains("chown(daemonLogDirectory, 0, 0)")
-            && topoffExtSrc.contains("chmod(daemonLogDirectory, 0o755)"),
+    check(logSrc.contains("atPath: daemonLogDirectory, withIntermediateDirectories: true")
+            && logSrc.contains("chown(daemonLogDirectory, 0, 0)")
+            && logSrc.contains("chmod(daemonLogDirectory, 0o755)"),
           "纵深-7", "缺席时 createDirectory + 归一化 root:wheel 0755（自举先例同款）")
     // 纵深-7 补（0.23.11 发版前 code-reviewer P1 收口）：①新建分支 chown 前属主
     // 拒——createDirectory 对已存在目录静默成功，stat(ENOENT)→create 竞速窗内
@@ -176,28 +177,31 @@ func runSecurityHardeningDomainScenarios() throws {
     // 纪律）；②门后文件形态守卫——目录复核只查属性面，daemon.log 若为 symlink
     // 则 rotate chown/chmod 与 append open 均跟随 = root 追写原语，lstat S_IFREG
     // 守卫降级返回（与 B5-1 同款纪律）。
-    check(topoffExtSrc.contains("createdStatus.st_uid != 0"),
+    check(logSrc.contains("createdStatus.st_uid != 0"),
           "纵深-7", "新建分支 chown 前属主拒（uid≠0 → 降级，防竞态投毒目录洗白）")
-    check(topoffExtSrc.contains("lstat(daemonLogPath, &fileLinkStatus)")
-            && topoffExtSrc.contains("(fileLinkStatus.st_mode & S_IFMT) != S_IFREG"),
+    check(logSrc.contains("lstat(daemonLogPath, &fileLinkStatus)")
+            && logSrc.contains("(fileLinkStatus.st_mode & S_IFMT) != S_IFREG"),
           "纵深-7", "门后文件形态守卫（lstat 不跟随 symlink——非 S_IFREG 降级返回）")
 
     // 纵深-8：rotate ≥8MB + append 属主/权限定版——阈值钉值（8MB 字面量）；
     // rename 前对将轮转文件 chown root:admin + chmod 0640（daemon.log.1 同批收敛）；
     // append open O_CREAT|O_WRONLY|O_APPEND 0o640 → chown(0,80) → chmod 0640 每次
     // double-guard（launchd 历史档 0644 首写即矫正，无需独立自举收敛段）。
-    check(topoffExtSrc.contains("daemonLogRotateBytes = 8 * 1024 * 1024"),
+    check(logSrc.contains("daemonLogRotateBytes = 8 * 1024 * 1024"),
           "纵深-8", "rotate 阈值钉值 8MB（8 * 1024 * 1024 字面量）")
-    check(topoffExtSrc.contains("logStatus.st_size >= off_t(daemonLogRotateBytes)")
-            && topoffExtSrc.contains("rename(daemonLogPath, daemonLogRotatedPath)")
-            && topoffExtSrc.contains(#"daemonLogRotatedPath = daemonLogDirectory + "/daemon.log.1""#),
+    check(logSrc.contains("logStatus.st_size >= off_t(daemonLogRotateBytes)")
+            && logSrc.contains("rename(daemonLogPath, daemonLogRotatedPath)")
+            && logSrc.contains(#"daemonLogRotatedPath = daemonLogDirectory + "/daemon.log.1""#),
           "纵深-8", "rotate 判定 + rename daemon.log.1（单份覆盖旧档）在位")
-    check(topoffExtSrc.components(separatedBy: "chown(daemonLogPath, 0, 80)").count - 1 == 2
-            && topoffExtSrc.components(separatedBy: "chmod(daemonLogPath, 0o640)").count - 1 == 2,
+    check(logSrc.components(separatedBy: "chown(daemonLogPath, 0, 80)").count - 1 == 2
+            && logSrc.components(separatedBy: "chmod(daemonLogPath, 0o640)").count - 1 == 2,
           "纵深-8", "root:admin 0640 双保恰好两处（rotate 前 + append 每次 double-guard）")
-    check(topoffExtSrc.contains("open(daemonLogPath, O_CREAT | O_WRONLY | O_APPEND, 0o640)")
-            && topoffExtSrc.contains(#"daemonLogPath = daemonLogDirectory + "/daemon.log""#),
+    check(logSrc.contains("open(daemonLogPath, O_CREAT | O_WRONLY | O_APPEND, 0o640)")
+            && logSrc.contains(#"daemonLogPath = daemonLogDirectory + "/daemon.log""#),
           "纵深-8", "append open 序列（O_CREAT|O_WRONLY|O_APPEND 0o640）+ 路径常量在位")
+    check(logSrc.components(separatedBy: "private static func writeDaemonLog(").count - 1 == 1
+              && !source("Sources/cellar-daemon/DaemonCore+Topoff.swift").contains("func writeDaemonLog("),
+          "纵深-6", "日志自写主体唯一落点（Log.swift 定义恰 1 处 ∧ 原宿主 Topoff.swift 零残留——迁出后防两处并存的双写漂移）")
 
     // 纵深-9：双 plist 无 StandardErrorPath（键级断言——App 模板含「无
     // StandardErrorPath」教训注释，字符串级 contains 反断言恒红不成立；两路线
@@ -323,4 +327,22 @@ func runSecurityHardeningDomainScenarios() throws {
             check(false, "纵深-12", "plistTemplate 开界未找到（内嵌常量缺失）")
         }
     }
+
+    // 纵深-13：daemon.log 行首时间戳（0.23.26 维护充满感知修正（2026-12-07）——
+    // 12-07 事故取证时 daemon.log 无时间戳，只能靠 os_log 启动态旁证定时刻）：
+    // 格式化器 en_US_POSIX + 固定格式在位（不受用户区域/12·24 小时制影响）+
+    // append 行携带时间戳 + 旧无时间戳形态反钉（防回退）。stderr 行与 persistLog
+    // 两行字面量（纵深-6）不受影响——时间戳仅进 daemon.log。时间戳成员 0.23.26
+    // 起与日志自写段同在 DaemonCore+Log.swift（Topoff 文件存量已超 800 行硬上限，
+    // 本批整段迁移，logTimestamp 回到文件内 private）。
+    check(logSrc.contains("private static let logTimestampFormatter: DateFormatter")
+            && logSrc.contains(#"Locale(identifier: "en_US_POSIX")"#)
+            && logSrc.contains(#"dateFormat = "yyyy-MM-dd HH:mm:ss""#),
+          "纵深-13", "行首时间戳格式化器（en_US_POSIX + 固定 yyyy-MM-dd HH:mm:ss）在位（DaemonCore+Log.swift）")
+    check(logSrc.contains(#"let line = Data((Self.logTimestamp() + " " + message + "\n").utf8)"#),
+          "纵深-13", "append 行携带行首时间戳在位（writeDaemonLog 步骤 3）")
+    check(logSrc.contains("logTimestampFormatter.timeZone = .current"),
+          "纵深-13", "时区每次刷新（本地时区即时跟随）在位（DaemonCore+Log.swift）")
+    check(!logSrc.contains(#"let line = Data((message + "\n").utf8)"#),
+          "纵深-13", "旧无时间戳 append 形态零残留（反钉——防回退）")
 }

@@ -463,16 +463,27 @@ struct Main {
         // doctor 检查 9 路线再分流 + 检查 8/9 口径统一 + 检查 3 身份分流——纯函数
         // 面，RobustnessDomain）。
         runRobustnessDomainScenarios()
+        // 0.23.26 维护充满感知修正（2026-12-07）：看门狗清醒时钟场景域——awakeNow()
+        // 单调性/非墙钟同源/睡眠间隙不误杀/真停摆仍检出 + tick 写入与装配接线源钉
+        // （WatchdogClockDomain）。
+        runWatchdogClockDomainScenarios()
         // 0.22.1 suppression 自动恢复决策场景域（方案 §1.1 判定规则钉死 + §4
         // 清单 ≥7 case：边沿/首包破例/current nil·false 全拒/mode 非 active
         // skip/冷却窗三分支——纯函数面，SuppressionRecoveryDomain）。
         runSuppressionRecoveryDomainScenarios()
-        // 0.23.25 §3：charge-to-full 系统维护充满感知与退让场景域（状态机全真值
-        // 表：指纹矩阵/双进入通道〔通知边沿 + 行为指纹 3 拍〕/三退出臂〔读回 != 100
-        // /超时 2h 强退/mode 关断结构承接注记〕/读回节奏 10 min + 边沿拍/常量关系
-        // 与校准共存交互〔3 < 10 证据优先序〕/B8 重启语义/wire 三态 round-trip
-        // ——纯函数面，MaintenanceFullChargeDomain）。
+        // 0.23.25 §3 → 0.23.26 维护充满感知修正（2026-12-07）：charge-to-full
+        // 系统维护充满感知与退让场景域（按实证重写真值表：越限阈值原生地板/域签名
+        // 一致性矩阵/行为指纹矩阵〔域=上限 80 真实形态〕/双进入通道〔通知边沿 +
+        // 指纹窗 10 拍〕/12-07 真机事件回放/常量关系与校准共存交互/B8 重启语义/
+        // wire 三态 round-trip——纯函数面，MaintenanceFullChargeDomain）。
         runMaintenanceFullChargeDomainScenarios()
+        // 0.23.26 维护充满感知修正：退出面场景域（exitEvidence 三态矩阵/电池态
+        // 保持/1 拍抖动/连续 2 拍 clear/域不一致清除/充满完成/惰性拍〔域由他人
+        // 掌权〕/超时强退——纯函数面，MaintenanceFullChargeExitDomain）。
+        runMaintenanceFullChargeExitDomainScenarios()
+        // 0.23.26 维护充满感知修正：12-07 真机轨迹回放（450 拍 RLE 逐拍）+ 指纹
+        // 进入配额 + daemon 接线源钉（MaintenanceFullChargeReplayDomain）。
+        runMaintenanceFullChargeReplayDomainScenarios()
         // 0.22.3 锁存持续性与周期读回场景域（方案 §1-§6：释放持续性〔单次一致
         // 不释放、连续两次 + 120s 瞬态守卫〕/确认拍置位与消费循环/周期到期纯函数/
         // 失速锚点推进与 stallDue/healTick degraded 簿记/未锁存全清/nil readback/

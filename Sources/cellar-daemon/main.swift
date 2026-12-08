@@ -112,7 +112,9 @@ scheduleHeartbeat(core: core)
 //    只管退出不管挂起；独立 GCD 队列，主 RunLoop 冻结时照常检出，exit(42) 自杀
 //    → KeepAlive SuccessfulExit:false 重拉。装配在 startup 之后：active 模式首
 //    tick 已落 lastTickAt，disabled 模式以装配时刻为参照——HeartbeatWatchdog）。
-scheduleHeartbeatWatchdog(core: core, startedAt: Date())
+//    0.23.26 维护充满感知修正：时基全取清醒时钟 awakeNow()——睡眠间隙不走表，
+//    睡醒不因墙钟跳变误杀；真停摆（清醒态 >150s 无 tick）仍自杀。
+scheduleHeartbeatWatchdog(core: core, startedAt: HeartbeatWatchdog.awakeNow())
 
 // 5.5 Phase 5 v1.1：风扇 tick（10 秒；与心跳错峰，锁内短临界区——方案 §3 锁纪律）。
 scheduleFanTick(core: core)
@@ -123,8 +125,9 @@ registerPowerNotifications(core: core)
 // 6.5 IOPS 插拔即时执法（WP3 折叠项：插电恢复充电从 ≤30s 缩到 1-2s）。
 registerPowerSourceWatcher()
 
-// 6.6 0.23.25 §2.1 charge-to-full 维护充满通知（Darwin 中心快路径；注册失败/
-//    通知不可达 → 行为指纹保底 ≤90s 检出——架构对通知不可达鲁棒，R1）。
+// 6.6 0.23.25 §2.1 charge-to-full 维护充满通知（Darwin 中心快路径；0.23.26 实证：
+//    通知仅 0→1 上升沿 post 一次且 DarkWake 内可能不触发——行为指纹（10 拍 ≈ 5 min）
+//    是主路径，通知仅作立即评估触发器；注册失败同样只影响响应时延）。
 registerMaintenanceFullChargeWatcher()
 
 lifecycleLog.info("daemon 启动完成：version=\(DaemonXPC.daemonVersion, privacy: .public)")
@@ -201,9 +204,11 @@ private func scheduleFanTick(core: DaemonCore) {
 // MARK: - 0.20.1 §2.2 心跳停摆自杀 watchdog（独立 GCD 队列）
 
 /// 每 30s 检查 `lastTickAt`（专用小锁读口，**永不取主状态锁**——无锁序倒置，
-/// 主线程持锁楔死时本线程照常运行）：超过 150s（3×30s tick + 60s 余量）→
-/// persistLog 遗言 → exit(42) 自杀（KeepAlive 重拉）。遗言与主线程 persistLog
-/// 并发写 stderr：一次性、退出前，最坏一条交错行——可接受（方案 §2.2 注记）。
+/// 主线程持锁楔死时本线程照常运行）：清醒时钟口径（0.23.26——三时间输入全取
+/// `HeartbeatWatchdog.awakeNow()`，睡眠期间 CLOCK_UPTIME_RAW 不走表，睡醒不误杀；
+/// 真停摆 = 清醒态 >150s（3×30s tick + 60s 余量）无 tick）→ persistLog 遗言 →
+/// exit(42) 自杀（KeepAlive 重拉）。遗言与主线程 persistLog 并发写 stderr：
+/// 一次性、退出前，最坏一条交错行——可接受（方案 §2.2 注记）。
 private func scheduleHeartbeatWatchdog(core: DaemonCore, startedAt: Date) {
     let timer = DispatchSource.makeTimerSource(
         queue: DispatchQueue(label: "com.cellar.daemon.watchdog", qos: .utility)
@@ -214,13 +219,15 @@ private func scheduleHeartbeatWatchdog(core: DaemonCore, startedAt: Date) {
     )
     timer.setEventHandler { [weak core] in
         guard let core else { return }
-        let now = Date()
+        // 0.23.26：检查拍 now 同取清醒时钟——与 lastTickAt/装配时刻同源作差才有
+        // 「睡眠不计时」语义（混入墙钟读数即回到睡眠误杀）。
+        let now = HeartbeatWatchdog.awakeNow()
         let lastTick = core.lastTickAtSnapshot()
         guard HeartbeatWatchdog.shouldSelfTerminate(
             lastTickAt: lastTick, watchdogStart: startedAt, now: now
         ) else { return }
         let age = Int(now.timeIntervalSince(lastTick ?? startedAt))
-        DaemonCore.persistLog("心跳停摆，自杀重启（lastTick 距今 \(age)s）——KeepAlive 将重拉")
+        DaemonCore.persistLog("心跳停摆，自杀重启（lastTick 距今 \(age)s，清醒时钟——不含睡眠）——KeepAlive 将重拉")
         exit(HeartbeatWatchdog.suicideExitCode)
     }
     timer.resume()
@@ -364,7 +371,7 @@ private func maintenanceFullChargeCallback(
 
 /// 注册 charge-to-full 通知（Darwin 中心；回调在主 RunLoop 派发——与电源通知/
 /// 心跳同串行，core 内部有锁无重入风险）。注册失败 → error 日志（行为指纹
-/// ≤90s 保底仍在，**不退出**——通知丢失只影响响应时延，§2.1）。
+/// 10 拍窗 ≈ 5 min 保底仍在，**不退出**——通知丢失只影响响应时延，§2.1）。
 private func registerMaintenanceFullChargeWatcher() {
     let center = CFNotificationCenterGetDarwinNotifyCenter()
     CFNotificationCenterAddObserver(

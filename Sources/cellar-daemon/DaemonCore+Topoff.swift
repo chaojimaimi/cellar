@@ -12,6 +12,13 @@ import CellarCore
 // 平台门控：全部消费点以 capabilities 含 "sub80" 为门（仅 27 终态上报——M1a 矩阵）；
 // 26 及更早零触及（26 行为零变化红线）。topoff 同受 mode/actionActive 门（执法总开关），
 // 不受编排开关门（§3.1 门语义）。
+//
+// 规模登记（0.23.26 评审建议）：daemon.log 自写段迁出（DaemonCore+Log.swift）后本文件
+// 回到 800 行硬上限内；`topoffConvergenceRouteLocked` 本体存量超 50 行纪律（两识别
+// 推进 + 迟滞 + 五臂读回 + 状态机消费同函数——拍内次序即契约，见维护充满-28 次序
+// 钉），暂不拆分。整理批可把 maintenance 侧栏（noteMaintenanceFullChargeSignal /
+// maintenanceFallingEdgeLocked / maintenanceExitReassertLocked）拆
+// DaemonCore+Maintenance.swift——源钉维护充满-26/27/28 读本文件，需同批改路径。
 extension DaemonCore {
     /// chargingDisabled 在窗判定（§3.1 汇聚目标派生输入——等价「完全放开」窗口）。
     /// ⚠️ 锁内只读谓词（调用方持主锁）；0.21.1 §1.1 门 b 起观测段自动放电共享
@@ -33,23 +40,104 @@ extension DaemonCore {
         let sub80Capable = capabilities?.contains(DaemonXPC.capabilitySub80) == true
         // chargingDisabled 在窗判定（§3.1 汇聚目标派生输入——等价「完全放开」窗口）。
         let chargingDisabledWindowActive = chargingDisabledWindowActiveLocked
-        // 0.21.0 §3.1 校准窗口识别（模式指纹；决策纯函数 CalibrationCoexistence.tick
-        // ——CellarCoreCheck 场景域钉死）。本函数调用点在 observationTickLocked
-        //（27 平台判别门控）——26 执法段/瞬态窗口零触及（红线：26 平台正常路径零变化）。
-        // 完全放开窗（fullOnce 临时放开窗 ∨ chargingDisabled 日程窗）惰性拍——窗内
-        // 充到 100 是显式意图，指纹不推进不进出（防误报「target=100 永不满足」的窗
-        // 形态推广）。边沿副作用：识别命中拍同步清零 violationTicks（R1-P2-4：识别
-        // 10 tick < strike 验证窗 20 tick——校准证据优先于违规证据；非持久化字段，
-        // 零落盘面）+ 进出 persistLog（§3.2 可观测——daemon.log 持久轨迹 + LogEvent 环）。
+        // 完全放开窗（fullOnce 临时放开窗 ∨ chargingDisabled 日程窗）——校准识别与
+        // 维护充满识别共用的惰性拍输入（窗内充到 100 是显式意图）。本函数调用点在
+        // observationTickLocked（27 平台判别门控）——26 执法段/瞬态窗口零触及
+        // （红线：26 平台正常路径零变化）。
         let fullOpenWindowActive = fullOnceWindowActive
             || chargingDisabledWindowActive
+        // 0.23.26 维护充满感知修正：域由他人掌权（完全放开窗 ∨ 放电/校准动作
+        // 活跃 ∨ mode 非 active——域值由窗/动作序列/关断清理掌权）→ maintenance
+        // 状态机惰性拍。
+        let maintenanceDomainOwnedElsewhere = fullOpenWindowActive
+            || actionTrack.isActive || policy.mode != "active"
+        // 0.23.25 §2.2 → **0.23.26 维护充满感知修正（2026-12-07）**：charge-to-full
+        // 系统维护充满状态机推进（**先于校准识别推进**——下方校准识别让位判定
+        // 消费本拍退让结论；决策纯函数 MaintenanceFullCharge.tick——CellarCoreCheck
+        // 场景域钉死）。信号边沿读清
+        // （main.swift CFNotificationCenter 回调经 noteMaintenanceFullChargeSignal
+        // 锁内置位——本拍消费；语义决策全在锁内 tick，照 IOPS watcher「回调只转发」
+        // 纪律）。tick 消费**上拍锁存的域签名判定**（进入前由既有五臂读回预检回填
+        // 〔下方 owned 分支〕、退让期由 maintenance-scoped 读回回填〔下方早退臂〕
+        // ——数据流钉死）。边沿副作用：进入拍 violationTicks 清零（证据优先，照
+        // 校准抑制 R1-P2-4 同款）+ 退出拍 B6 边沿重申写 + 进出 persistLog +
+        // LogEvent（0.20.1 可观测纪律）。
+        let maintenanceSignalBeat = maintenanceSignalPending
+        maintenanceSignalPending = false
+        // now 取清醒时钟（与看门狗同时基）：超时/配额窗不计睡眠——外接着合盖睡 8 h 醒来不应误报超时强退。
+        let maintenanceTick = MaintenanceFullCharge.tick(
+            state: maintenanceFullChargeState,
+            signalPending: maintenanceSignalBeat,
+            domainConsistent: maintenanceFullChargeState.lastDomainConsistent,
+            percent: snapshot.percent,
+            externalConnected: snapshot.externalConnected,
+            isCharging: snapshot.isCharging,
+            target: policy.upperLimit,
+            domainOwnedElsewhere: maintenanceDomainOwnedElsewhere,
+            now: HeartbeatWatchdog.awakeNow())
+        maintenanceFullChargeState = maintenanceTick.state
+        if maintenanceTick.entrySuppressed {
+            // 配额耗尽一次性告警（上升沿 warn 一次——每拍都发会刷屏）。
+            if !maintenanceEntrySuppressedAnnounced {
+                maintenanceEntrySuppressedAnnounced = true
+                let message = "维护充满进入命中但配额已耗尽（\(MaintenanceFullCharge.entryBudget) 次 / \(Int(MaintenanceFullCharge.episodeBudgetWindow / 3600)) h）——不再退让：真实维护充满约 21 天一次，短时反复疑为持续性「agent 无视域」形态或伪造通知，交还 strike/降级链"
+                Self.persistLog("维护充满：\(message)")
+                events.append(LogEvent(category: .control, level: .warn, message: message))
+            }
+        } else {
+            maintenanceEntrySuppressedAnnounced = false
+        }
+        if maintenanceTick.risingEdge {
+            // plan.violationTicksReset 消费（证据优先——退让开始即不带旧违规证据，
+            // 防出退让后首拍误 strike；非持久化字段，零落盘面）。
+            topoffState.violationTicks = 0
+            let channel = maintenanceSignalBeat
+                ? "通知边沿（chargingtofulloverride post——快路径）"
+                : "行为指纹（域签名一致 ∧ 外接 ∧ 充电 ∧ 电量 > max(上限, 原生地板 \(Topoff.degradedLimit))+\(Topoff.violationMarginPercent) 持续 \(MaintenanceFullCharge.fingerprintTicksRequired) 拍——主路径）"
+            let message = "维护充满退让进入：charge-to-full override 识别命中（\(channel)）——三臂退让（strike/轻量重申/域随写暂停），配合系统充满（约 1 h，99% 尾段更久，期间充电上限由系统临时接管）；读回节奏 \(Int(MaintenanceFullCharge.readbackInterval / 60)) min + 边沿拍，系统恢复后自动恢复执法（外接超时 \(Int(MaintenanceFullCharge.timeout / 3600)) h 强退兜底）"
+            Self.persistLog("维护充满：\(message)")
+            events.append(LogEvent(category: .control, level: .info, message: message))
+        } else if maintenanceTick.fallingEdge {
+            maintenanceFallingEdgeLocked(
+                timeoutExit: maintenanceTick.timeoutExit,
+                windowExit: maintenanceTick.windowExit,
+                now: now, events: &events)
+        }
+
+        // 0.21.0 §3.1 校准窗口识别（模式指纹；决策纯函数 CalibrationCoexistence.tick
+        // ——CellarCoreCheck 场景域钉死）。完全放开窗惰性拍——窗内充到 100 是显式
+        // 意图，指纹不推进不进出（防误报「target=100 永不满足」的窗形态推广）。
+        // 边沿副作用：识别命中拍同步清零 violationTicks（R1-P2-4：识别 10 tick <
+        // strike 验证窗 20 tick——校准证据优先于违规证据；非持久化字段，零落盘面）
+        // + 进出 persistLog（§3.2 可观测——daemon.log 持久轨迹 + LogEvent 环）。
+        // **0.23.26 校准识别让位**（维护充满感知修正）：维护充满退让中、或指纹命中
+        // 但进入配额耗尽的拍——① 识别态清零（写法照 fullOnce 窗清先例
+        // DaemonCore+OneShot；半截识别窗不跨回合保留——否则退出后 100% 顶充几拍即
+        // 凑满窗误报「校准」）；② 本拍惰性（复用完全放开窗的惰性拍语义：状态原样、
+        // 不推进不进出）。动机：两识别在 ≥95% 充电段同形——0.23.25 真机事件实际由
+        // 校准识别兜底承接，横幅语义错位（系统维护充满被标成「校准疑似」）且两横幅
+        // 并存；维护充满识别（域签名 + 越限阈值）更具体，由它独占本回合的标注与
+        // 退让。校准识别在维护充满退出拍即恢复（退出拍 active=false——100% 停充
+        // 形态指纹不命中，从空态重新计窗）。
+        let calibrationYield = maintenanceFullChargeState.active
+            || maintenanceTick.entrySuppressed
+        if calibrationYield,
+           calibrationCoexistenceState != CalibrationCoexistence.State.empty {
+            calibrationCoexistenceState = CalibrationCoexistence.State.empty
+            let reason = maintenanceTick.entrySuppressed
+                ? "进入配额耗尽，交还 strike/降级链"
+                : "维护充满退让中"
+            let message = "校准识别让位：维护充满识别接管（\(reason)）——校准识别态清零（更具体的识别独占回合标注，两横幅不再并存），维护充满退出后从空态重新识别"
+            Self.persistLog("校准共存：\(message)")
+            events.append(LogEvent(category: .control, level: .info, message: message))
+        }
         let calibrationTick = CalibrationCoexistence.tick(
             state: calibrationCoexistenceState,
             percent: snapshot.percent,
             externalConnected: snapshot.externalConnected,
             isCharging: snapshot.isCharging,
             target: policy.upperLimit,
-            fullOpenWindow: fullOpenWindowActive
+            fullOpenWindow: fullOpenWindowActive || calibrationYield
         )
         calibrationCoexistenceState = calibrationTick.state
         if calibrationTick.risingEdge {
@@ -61,41 +149,6 @@ extension DaemonCore {
             let message = "校准抑制退出：指纹失效（percent < \(CalibrationCoexistence.percentGate) ∨ target > \(CalibrationCoexistence.targetGate)）——既有链恢复（下拍幂等重写/域对账）"
             Self.persistLog("校准共存：\(message)")
             events.append(LogEvent(category: .control, level: .info, message: message))
-        }
-        // 0.23.25 §2.2：charge-to-full 系统维护充满状态机推进（校准 tick 同位——
-        // 决策纯函数 MaintenanceFullCharge.tick——CellarCoreCheck 场景域钉死）。
-        // 信号边沿读清（main.swift CFNotificationCenter 回调经
-        // noteMaintenanceFullChargeSignal 锁内置位——本拍消费；语义决策全在锁内
-        // tick，照 IOPS watcher「回调只转发」纪律）。tick 消费**上拍锁存读回**
-        // （进入前由既有五臂读回预检回填〔下方 owned 分支〕、退让期由
-        // maintenance-scoped 读回回填〔下方早退臂〕——终审 P3 数据流钉死）。边沿
-        // 副作用：进入拍 violationTicks 清零（证据优先，照校准抑制 R1-P2-4 同款）
-        // + 退出拍 B6 边沿重申写 + 进出 persistLog + LogEvent（0.20.1 可观测纪律）。
-        let maintenanceSignalBeat = maintenanceSignalPending
-        maintenanceSignalPending = false
-        let maintenanceTick = MaintenanceFullCharge.tick(
-            state: maintenanceFullChargeState,
-            signalPending: maintenanceSignalBeat,
-            readback: maintenanceFullChargeState.lastReadbackLimit,
-            percent: snapshot.percent,
-            externalConnected: snapshot.externalConnected,
-            isCharging: snapshot.isCharging,
-            target: policy.upperLimit,
-            now: now)
-        maintenanceFullChargeState = maintenanceTick.state
-        if maintenanceTick.risingEdge {
-            // plan.violationTicksReset 消费（证据优先——退让开始即不带旧违规证据，
-            // 防出退让后首拍误 strike；非持久化字段，零落盘面）。
-            topoffState.violationTicks = 0
-            let channel = maintenanceSignalBeat
-                ? "通知边沿（chargingtofulloverride post——快路径）"
-                : "行为指纹（读回 limit=100 ∧ 充电 ∧ 超限 ≥\(MaintenanceFullCharge.fingerprintTicksRequired) 拍——保底路径）"
-            let message = "维护充满退让进入：charge-to-full override 识别命中（\(channel)）——三臂退让（strike/轻量重申/域随写暂停），配合系统充满（预计 15-25 min，期间充电上限由系统临时接管）；读回节奏 \(Int(MaintenanceFullCharge.readbackInterval / 60)) min + 边沿拍，系统恢复后自动恢复执法（超时 \(Int(MaintenanceFullCharge.timeout / 3600)) h 强退兜底）"
-            Self.persistLog("维护充满：\(message)")
-            events.append(LogEvent(category: .control, level: .info, message: message))
-        } else if maintenanceTick.fallingEdge {
-            maintenanceFallingEdgeLocked(
-                timeoutExit: maintenanceTick.timeoutExit, now: now, events: &events)
         }
         // 0.21.0 §2.2：迟滞 tick 消费（**sub80 门内——26 零触及**；置于路由计算之前，
         // convergenceRoute 以本拍挂载结论为输入）。fullOnce 临时放开窗并入退出臂
@@ -123,7 +176,7 @@ extension DaemonCore {
         defer { persistTopoffHonestyStateLocked(previous: honestyBefore) }
         // 0.20.1 观测性：每 tick 一行持久轨迹（wedge 事件教训——LogEvent 内存环随进程
         // 消失致事后不可溯源；本行落 daemon.log，卡死时最后一行即 wedge 现场）。
-        Self.persistLog("topoff tick：target=\(route.convergenceTarget.map(String.init) ?? "nil") owned=\(route.topoffOwned) percent=\(snapshot.percent) charging=\(snapshot.isCharging) ext=\(snapshot.externalConnected) degraded=\(topoffState.degraded) off=\(topoffState.off) lastWritten=\(topoffState.lastWrittenLimit.map(String.init) ?? "nil")")
+        Self.persistLog("topoff tick：target=\(route.convergenceTarget.map(String.init) ?? "nil") owned=\(route.topoffOwned) percent=\(snapshot.percent) charging=\(snapshot.isCharging) ext=\(snapshot.externalConnected) degraded=\(topoffState.degraded) off=\(topoffState.off) lastWritten=\(topoffState.lastWrittenLimit.map(String.init) ?? "nil") maint=\(maintenanceFullChargeState.active ? 1 : 0) fp=\(maintenanceFullChargeState.fingerprintTicks)")
         // 0.22.3 §3 失速检测（观测层第二传感器——锚点维护 + stallDue 判定；纯函数
         // Topoff.stallTick 钉面，daemon 只消费）。置于 owned 分支外——!owned 重置
         // 条件全拍生效（mode 关 / 全开窗等非承载拍锚点必清）；校准
@@ -176,17 +229,20 @@ extension DaemonCore {
         if suppression.suspendTopoffArms {
             return
         }
-        // 0.23.25 §2.2：maintenance 退让早退臂（**不与校准早退并列后置**——结构 =
-        // 「按节奏 maintenance-scoped 读回 → 读回值写 state.lastReadback → 状态机
-        // 重评退出 → 未退出才 return」）。读回节奏：周期 10 min（照健康稳态 2 子
-        // 进程/10 min 成本口径）+ 信号边沿拍立即一次——充满完成时 powerd 恢复
-        // SOC limit → PowerUIAgent 重写域 → 下一读回即见 limit != 100；15-25 min
-        // 充满窗内 2-3 次读回即覆盖恢复检出，不退化为 2h 超时。**B5 红线**：本臂
-        // 为新增臂——Topoff.swift 纯函数本体零改动；退让 = 调用侧早退 + 退出边沿
-        // 副作用（B6——maintenanceFallingEdgeLocked）。既有五臂读回预检（下方
-        // owned 分支）零改动；校准抑制活跃期本臂不可达（上方校准早退先于本臂——
-        // 评审 P3 登记：指纹通道结构性不可达，仅通知通道可进入，校准完成后自然
-        // 退出，R8）。
+        // **0.23.26 维护充满感知修正（2026-12-07）**：maintenance 退让早退臂——
+        // 结构简化为「按节奏 maintenance-scoped 读回 → 只锁存域签名判定，不再同拍
+        // 重评 tick」（退出判据已由上方每拍推进拍评估；若本臂再 tick 一次，会把
+        // 同一拍快照的 clear 证据重复计数，破坏「连续 2 拍」语义）。退让期读回
+        // 只为刷新「域被外部改写」证据（域签名不一致 → 下拍推进拍计 clear 证据
+        // → 连续 2 拍退出——既有覆写自愈链接管）：周期 10 min（照健康稳态 2 子
+        // 进程/10 min 成本口径）+ 信号边沿拍立即一次。**B5 红线不变**：本臂为
+        // 新增臂——Topoff.swift 纯函数本体零改动；退让 = 调用侧早退 + 退出边沿
+        // 副作用（B6——maintenanceFallingEdgeLocked，仅上方推进拍边沿可达）。
+        // 既有五臂读回预检（下方 owned 分支）零改动；校准抑制早退先于本臂——
+        // **0.23.26 起两态互斥**（上方校准识别让位：退让期校准识别态恒为空，
+        // suppressionPlan 不早退，本臂恒可达。0.23.25「两态并存」形态随之消失——原
+        // 并存期 B6 重申写可落在校准抑制仍 suspected 的窗口内，且维护充满退出后横幅
+        // 残留「校准疑似」错位标注）。退让结束后校准识别从空态重新计窗。
         if maintenanceFullChargeState.active {
             if MaintenanceFullCharge.readbackDue(
                 last: maintenanceLastReadbackAt,
@@ -194,33 +250,15 @@ extension DaemonCore {
                 now: now
             ) {
                 let fresh = TopoffWriter.read(run: Self.runProcessCapture)
-                maintenanceFullChargeState.lastReadbackLimit = fresh.map { $0.limit }
+                maintenanceFullChargeState.lastDomainConsistent = MaintenanceFullCharge.domainConsistent(
+                    readbackLimit: fresh?.limit, featureState: fresh?.featureState,
+                    writtenLimit: topoffState.lastWrittenLimit)
                 // 读尝试即推进节奏簿记（无论成败——评审 P2-2：失败不加速重试）。
                 maintenanceLastReadbackAt = now
-                Self.persistLog("维护充满退让读回（\(maintenanceSignalBeat ? "信号边沿拍" : "周期拍")）：limit=\(fresh?.limit.map(String.init) ?? "缺席/读失败")——\(fresh?.limit == MaintenanceFullCharge.overrideLimit ? "override 仍在位（继续退让）" : "系统已恢复（本拍重评退出）")")
-                // 同拍重评退出（新鲜读回注入；signalPending 已在推进拍消费——重评
-                // 只走退出臂，不重走进入通道）。
-                let reevaluated = MaintenanceFullCharge.tick(
-                    state: maintenanceFullChargeState,
-                    signalPending: false,
-                    readback: maintenanceFullChargeState.lastReadbackLimit,
-                    percent: snapshot.percent,
-                    externalConnected: snapshot.externalConnected,
-                    isCharging: snapshot.isCharging,
-                    target: policy.upperLimit,
-                    now: now)
-                maintenanceFullChargeState = reevaluated.state
-                if reevaluated.fallingEdge {
-                    // 退出拍不早退——既有链同拍恢复（五臂读回预检/channelTick 接管；
-                    // B6 重申写已落，幂等分支不重复发射）。
-                    maintenanceFallingEdgeLocked(
-                        timeoutExit: reevaluated.timeoutExit, now: now, events: &events)
-                } else {
-                    return   // 未退出：三臂早退（suspendEnforcementArms 消费点）
-                }
-            } else {
-                return   // 非读回拍：静默退让（零子进程成本——15-25 min 窗内仅 2-3 次读回）
+                let consistent = maintenanceFullChargeState.lastDomainConsistent
+                Self.persistLog("维护充满退让读回（\(maintenanceSignalBeat ? "信号边沿拍" : "周期拍")）：域签名\(consistent == true ? "一致" : (consistent == false ? "不一致——本态下拍计 clear 证据" : "缺席/读失败"))（读回 limit=\(fresh?.limit.map(String.init) ?? "缺席") featureState=\(fresh?.featureState.map(String.init) ?? "缺席") 写入 \(topoffState.lastWrittenLimit.map(String.init) ?? "nil")）")
             }
+            return   // 三臂早退（suspendEnforcementArms 消费点）——退出只经上方每拍推进拍
         }
         if route.topoffOwned {
             // 通道承载（<80 或域承载全区间）：off 清除（重新承载）→ 状态机推进。
@@ -275,10 +313,12 @@ extension DaemonCore {
             }
             if let readbackArm {
                 domainReadback = TopoffWriter.read(run: Self.runProcessCapture)
-                // 0.23.25：读回值回填 maintenance 锁存（「tick 消费上拍锁存值」
-                // 数据流——进入前由本臂回填，供下拍指纹通道/退出评估消费；臂面
-                // 本体零改动——B5）。
-                maintenanceFullChargeState.lastReadbackLimit = domainReadback.map { $0.limit }
+                // 0.23.26 维护充满感知修正：进入前回填域签名判定，供下拍指纹通道
+                // 消费（「tick 消费上拍锁存值」数据流；臂面本体零改动——B5）。
+                maintenanceFullChargeState.lastDomainConsistent = MaintenanceFullCharge.domainConsistent(
+                    readbackLimit: domainReadback?.limit,
+                    featureState: domainReadback?.featureState,
+                    writtenLimit: topoffState.lastWrittenLimit)
                 // 读尝试即推进周期簿记 + 清确认拍请求（无论读成败——评审 P2-2）。
                 topoffState.lastPeriodicReadbackAt = now
                 topoffState.pendingSuppressionConfirmation = false
@@ -383,19 +423,33 @@ extension DaemonCore {
     }
 
     /// maintenance 退出边沿副作用（persistLog + LogEvent + B6 边沿重申写）。
-    /// 超时强退 warn（R2：缠斗回既有链——strike 验证窗/重申/降级语义照旧，诚实
-    /// 降级对覆写形态无益是既有钉死语义，不新增对抗）；读回退出 info。仅 27
-    /// 观测段消费链内可达（26 红线零触及）。
+    /// **0.23.26 维护充满感知修正（2026-12-07）**消息三选一：超时强退 warn（缠斗
+    /// 回既有链——strike 验证窗/重申/降级语义照旧，诚实降级对覆写形态无益是既有
+    /// 钉死语义，不新增对抗）；域由他人掌权 info（完全放开窗/校准动作序列/mode
+    /// 关断接管域写）；默认 = 连续 2 拍 clear 确认退出 info（系统按上限停充/充满
+    /// 完成/域被外部改写）。仅 27 观测段消费链内可达（26 红线零触及）。
     private func maintenanceFallingEdgeLocked(
-        timeoutExit: Bool, now: Date, events: inout [LogEvent]
+        timeoutExit: Bool, windowExit: Bool, now: Date, events: inout [LogEvent]
     ) {
-        let message = timeoutExit
-            ? "维护充满退让退出：超时 \(Int(MaintenanceFullCharge.timeout / 3600)) h 强退（系统 override 未在预期 15-25 min 窗内撤销——兜底系统 hang；缠斗回既有链：strike 验证窗/重申/降级语义照旧，warn 可溯源）"
-            : "维护充满退让退出：最近域读回 limit ≠ 100（powerd 已恢复 SOC limit ∧ PowerUIAgent 重写域）——既有链恢复（B6 边沿重申写 target + violationTicks 清零起步；边沿写失败由既有覆写签名重写臂兜底）"
+        let message: String
+        let level: LogLevel
+        if timeoutExit {
+            level = .warn
+            message = "维护充满退让退出：外接超时 \(Int(MaintenanceFullCharge.timeout / 3600)) h 强退（系统 override 在外接 2 h 内未清除——兜底系统 hang；缠斗回既有链：strike 验证窗/重申/降级语义照旧，warn 可溯源）"
+        } else if windowExit {
+            level = .info
+            message = "维护充满退让退出：域由他人掌权（完全放开窗/校准动作/mode 关断）——窗/动作序列/关断清理接管域写"
+        } else {
+            level = .info
+            message = "维护充满退让退出：连续 \(MaintenanceFullCharge.exitConfirmTicks) 拍确认系统已恢复按上限停充（或充满完成/域被外部改写）——既有链恢复（B6 边沿重申写 target + violationTicks 清零起步；边沿写失败由既有覆写签名重写臂兜底）"
+        }
         Self.persistLog("维护充满：\(message)")
         events.append(LogEvent(
-            category: .control, level: timeoutExit ? .warn : .info, message: message
+            category: .control, level: level, message: message
         ))
+        // 读回节奏簿记随退出复位（与 mode 关断守卫 / fullOnce 窗清两处对称——否则
+        // 退出后 10 min 内重入时首个 maintenance-scoped 读回被旧时间戳推迟）。
+        maintenanceLastReadbackAt = nil
         maintenanceExitReassertLocked(now: now, events: &events)
     }
 
@@ -634,190 +688,5 @@ extension DaemonCore {
         } else {
             Self.persistLog("CHIE 迟滞关断清理：挂载解除（无 0x8 驻留——零写归位）")
         }
-    }
-
-    // MARK: - daemon.log 自写（0.23.11 B5-4 双路线统一）
-
-    /// 文件日志目录/路径（CLI DaemonInstaller.logDirectory 同值——install 建目录
-    /// 路线与 daemon 自写路线同目录；App BTM 路线无人建目录 → 本函数自建）。
-    private static let daemonLogDirectory = "/Library/Logs/Cellar"
-    private static let daemonLogPath = daemonLogDirectory + "/daemon.log"
-    /// 轮转档（单份，覆盖旧档）。
-    private static let daemonLogRotatedPath = daemonLogDirectory + "/daemon.log.1"
-    /// rotate 阈值（≥8MB 轮转单份 daemon.log.1）。
-    private static let daemonLogRotateBytes = 8 * 1024 * 1024
-    /// 文件日志全程串行锁（stat/rotate/open/write）：DaemonCore 主锁内约 40 处
-    /// persistLog 调用 + main.swift watchdog 独立队列遗言路径 ≥1 处例外——本锁
-    /// 串行化文件面（R6：遗言与主线程并发写互不撕裂；O_APPEND 单写原子兜底）。
-    private static let logLock = NSLock()
-    /// 文件日志失败一次性告警标记（logLock 内访问——B3-1 词表缓存同款纪律）。
-    nonisolated(unsafe) private static var daemonLogFailureAnnounced = false
-    /// 文件日志降级告警通道（一次性 error，防每刷）。
-    private static let daemonLogLogger = Logger(subsystem: "com.cellar", category: "daemon-log")
-
-    /// 关键动作持久日志（0.23.11 B5-4 双路线统一）：stderr 保留（进程调试）+
-    /// 自写 /Library/Logs/Cellar/daemon.log（**root:admin 0640**——与 daemon 鉴权
-    /// 边界一致：admin 组可读排障，非 admin 本地用户不可读；8MB rotate 单份
-    /// daemon.log.1）。**不依赖 launchd StandardErrorPath**（App BTM 路线内嵌
-    /// plist 无该键——spawn 失败教训注释钉死；CLI 手工路线模板 0.23.11 起同步
-    /// 删除，两路线日志统一由本函数承担）。**并发模型（plan-reviewer P2-a 修订）**：
-    /// DaemonCore 锁内约 40 处调用 + watchdog 独立队列 ≥1 处例外（main.swift:199-216
-    /// 遗言路径）——writeDaemonLog 自带 static NSLock 串行化 stat/rotate/open/write。
-    /// 写失败降级 stderr-only + 一次性 os_log error（不每刷）。0.20.1 P0 溯源目标
-    /// 在 App 主路线达成（0.20.1 时点 stderr 输出被 launchd 丢弃——persistLog 旧注记）。
-    static func persistLog(_ message: String) {
-        FileHandle.standardError.write(Data((message + "\n").utf8))
-        writeDaemonLog(message)
-    }
-
-    /// daemon.log 自写（stderr 之外的第二落点）。全程持 logLock；任一失败 →
-    /// 本函数 return（stderr-only 降级）+ 一次性 error——stderr 主路径永不失效。
-    /// 步骤：①目录防护（CWE-59/61——投毒目录下 append-open 跟随 symlink = root
-    /// 写任意文件，先于一切写路径判定）；②rotate ≥8MB（rename 前收敛属主/权限）；
-    /// ③append 写 + 属主/权限定版（每次写路径双保，无需独立自举收敛段）。
-    private static func writeDaemonLog(_ message: String) {
-        logLock.lock()
-        defer { logLock.unlock() }
-
-        // 1. 目录防护先行：照 AppSide/CLI 目录纪律同款判定 verifyRootOwnedDirectory
-        //    （uid==0 ∧ 无组/其他写位）。已存在且判定不过 → 疑似预创建投毒目录，
-        //    不写文件日志（日志非关键路径，不 fail-secure 退出）。目录合规后
-        //    （root 专属写位）+ 步骤 1.5 文件形态守卫在位，chown/chmod 收敛安全。
-        var directoryStatus = stat()
-        if stat(daemonLogDirectory, &directoryStatus) == 0 {
-            guard verifyRootOwnedDirectory(path: daemonLogDirectory) else {
-                announceFileLogDegraded("数据目录疑似非 root 属主，文件日志停用")
-                return
-            }
-        } else {
-            // 不存在 → createDirectory（root 上下文建）+ 归一化 root:wheel 0755
-            // （照 CLI install/main.swift 自举先例）+ 复核一次 verifyRootOwnedDirectory
-            // （stat→createDirectory 单调用窗闭窗——不过则当次降级 stderr-only）。
-            do {
-                try FileManager.default.createDirectory(
-                    atPath: daemonLogDirectory, withIntermediateDirectories: true)
-            } catch {
-                announceFileLogDegraded("日志目录创建失败（\(error.localizedDescription)）")
-                return
-            }
-            // B5 评审 P1 修复：createDirectory 对已存在目录静默成功——stat(ENOENT)
-            // → create 之间的竞速窗内（/Library/Logs 组可写降级态）攻击者可植入投毒
-            // 目录；**无条件 chown 会把投毒目录洗白成合规态**（摧毁 uid 证据）——照
-            // CLI install P1-1 纪律（PlaceholderCommands「无条件 chown 会洗白」）：
-            // uid≠0 的既有目录 chown 前拒，人工处置。
-            var createdStatus = stat()
-            if stat(daemonLogDirectory, &createdStatus) == 0,
-               createdStatus.st_uid != 0 {
-                announceFileLogDegraded("新建日志目录属主非 root（疑似竞态预创建），文件日志停用")
-                return
-            }
-            chown(daemonLogDirectory, 0, 0)
-            chmod(daemonLogDirectory, 0o755)
-            guard verifyRootOwnedDirectory(path: daemonLogDirectory) else {
-                announceFileLogDegraded("数据目录疑似非 root 属主，文件日志停用")
-                return
-            }
-        }
-
-        // 1.5 门后文件形态守卫（B5 评审 P1 修复）：目录复核只查目录属性面——竞态
-        //    洗白形态下目录内的 daemon.log 可能是 symlink，步骤 2 的 chown/chmod 与
-        //    步骤 3 的 open 均跟随 symlink = root 追写原语（如 /etc/sudoers 被改属主
-        //    权限）。lstat 不跟随：存在且非普通文件（S_IFREG）→ 降级返回（与 B5-1
-        //    同款纪律）；不存在（首写）→ 直接进 rotate/append。
-        var fileLinkStatus = stat()
-        if lstat(daemonLogPath, &fileLinkStatus) == 0,
-           (fileLinkStatus.st_mode & S_IFMT) != S_IFREG {
-            announceFileLogDegraded("日志文件形态异常（非普通文件，疑似符号链接），文件日志停用")
-            return
-        }
-
-        // 2. rotate：写前 stat daemon.log size ≥ 8MB → rename 前对将轮转文件
-        //    chown root:admin + chmod 0640（daemon.log.1 收敛挂此，与 daemon.log
-        //    同批）→ rename 原子覆盖旧档。
-        var logStatus = stat()
-        if stat(daemonLogPath, &logStatus) == 0,
-           logStatus.st_size >= off_t(daemonLogRotateBytes) {
-            chown(daemonLogPath, 0, 80)   // root:admin（gid 80——鉴权模型信任 admin 组）
-            chmod(daemonLogPath, 0o640)
-            if rename(daemonLogPath, daemonLogRotatedPath) != 0 {
-                announceFileLogDegraded("日志轮转 rename 失败（errno \(errno)）——本拍继续 append")
-            }
-        }
-
-        // 3. append 写 + 属主/权限定版（root:admin 0640）：open mode 受 umask、
-        //    launchd 历史建档 0644——每次写路径双保（chown/chmod），launchd 历史
-        //    档在目录门 + logLock 内的首写即被矫正，无需独立自举收敛段。
-        let fd = open(daemonLogPath, O_CREAT | O_WRONLY | O_APPEND, 0o640)
-        guard fd >= 0 else {
-            announceFileLogDegraded("日志文件打开失败（errno \(errno)）")
-            return
-        }
-        chown(daemonLogPath, 0, 80)
-        chmod(daemonLogPath, 0o640)
-        let line = Data((message + "\n").utf8)
-        let written = line.withUnsafeBytes { raw -> Int in
-            guard let base = raw.baseAddress else { return -1 }
-            return write(fd, base, raw.count)
-        }
-        close(fd)
-        if written < line.count {
-            announceFileLogDegraded("日志写入失败（written \(written)/\(line.count)）")
-        }
-    }
-
-    /// 文件日志降级一次性告警（daemonLogFailureAnnounced 防刷屏；stderr 主路径
-    /// 永不失效，降级仅指文件侧——日志非关键路径不阻塞执法动作）。
-    private static func announceFileLogDegraded(_ reason: String) {
-        guard !daemonLogFailureAnnounced else { return }
-        daemonLogFailureAnnounced = true
-        daemonLogLogger.error("daemon 文件日志停用（stderr-only 降级）：\(reason, privacy: .public)")
-    }
-
-    /// 子进程捕获（stdout+stderr 合并 + 退出码；DoctorCommand 同款实现——daemon root
-    /// 上下文运行 defaults/notifyutil）。
-    /// 0.20.1 P0 健壮性（真机 wedge 事件——走查②）：
-    /// ①**先 read-to-EOF 后收尸**（原实现先 wait 后读——子进程输出塞满 64KB 管道
-    ///   缓冲时子进程阻塞写、父进程阻塞等退出，互等死锁形态；read-to-EOF
-    ///   在子进程退出/关闭 stdout 时自然返回，顺序不可倒置）；
-    /// ②**10s 看门狗 terminate**（子进程挂起不永久持锁楔死 daemon）。
-    /// 0.20.1 P0 死锁根治（真机 wedge 事件二——放电收尾拍，sample 线程栈实证）：
-    /// ③**禁用 waitUntilExit——它在调用线程内嵌 RunLoop 等待**，等待期间主线程
-    ///   心跳 timer 回调重入 performTickLocked，对同一线程已持有的状态锁
-    ///   psynch 死锁（XPC handlePeerEvent 等锁全灭=daemon 整体失联）。改用
-    ///   terminationHandler 信号 DispatchSemaphore——Foundation 在内部 GCD 线程
-    ///   回调，不触碰调用方 RunLoop，重入路径不存在；wait 带 5s 兜底（EOF 后
-    ///   信号通常已先行到达；超时再补 terminate 并短等，保证 terminationStatus
-    ///   只在退出后读取）。
-    static func runProcessCapture(
-        _ executablePath: String, _ arguments: [String]
-    ) -> (output: String, exitCode: Int32) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: executablePath)
-        process.arguments = arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        // R3-P3 纪律：terminationHandler 前置于 run()——run 与赋值间隙退出的窄窗
-        // 不再依赖 Foundation 追溯回调行为。
-        let exited = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exited.signal() }
-        do {
-            try process.run()
-        } catch {
-            return ("", -1)
-        }
-        let watchdog = DispatchWorkItem {
-            if process.isRunning { process.terminate() }
-        }
-        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(Topoff.subprocessTimeoutSeconds), execute: watchdog)
-        // 先读至 EOF（子进程退出或被看门狗 terminate 时返回），再等退出信号收尸
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        if exited.wait(timeout: .now() + .seconds(5)) == .timedOut {
-            if process.isRunning { process.terminate() }
-            _ = exited.wait(timeout: .now() + .seconds(5))
-        }
-        watchdog.cancel()
-        let exitCode = process.terminationStatus
-        return (String(data: data, encoding: .utf8) ?? "", exitCode)
     }
 }

@@ -181,22 +181,28 @@ final class DaemonCore: @unchecked Sendable {
     /// 识别窗；strike 有 20 tick 窗 + ×3 封顶兜底，识别空窗不构成执法回归，零新增
     /// 落盘面）。
     var calibrationCoexistenceState = CalibrationCoexistence.State()
-    /// 0.23.25 §2.2 charge-to-full 系统维护充满退让态（结构体定义在 CellarCore
-    /// MaintenanceFullCharge.swift；决策全在纯函数，副作用在 DaemonCore+Topoff.swift
-    /// 的 topoffConvergenceRouteLocked 推进/早退臂消费段——27 观测段封闭，B1）。
+    /// 0.23.25 §2.2 → **0.23.26 维护充满感知修正（2026-12-07）**：charge-to-full
+    /// 系统维护充满退让态（结构体定义在 CellarCore MaintenanceFullCharge.swift；
+    /// 决策全在纯函数，副作用在 DaemonCore+Topoff.swift 的
+    /// topoffConvergenceRouteLocked 推进/早退臂消费段——27 观测段封闭，B1）。
     /// **不持久化**（B8——照 calibrationCoexistenceState 先例：退让中 daemon 重启
-    /// → ≤90s 指纹重识别空窗，期间回既有缠斗（良性，任务书 §5 R7 登记），零新增
-    /// 落盘面）。
+    /// → 指纹窗内重识别（空窗 ≈ 指纹窗 + 1~2 拍 ≈ 6 min），期间回既有缠斗
+    ///（良性），零新增落盘面）。
     var maintenanceFullChargeState = MaintenanceFullCharge.State()
     /// 0.23.25 §2.1 Darwin 通知边沿旗标（main.swift CFNotificationCenter 回调经
     /// noteMaintenanceFullChargeSignal 锁内置位；topoffConvergenceRouteLocked 推进
-    /// 拍读清）。**内存态不持久化**（通知丢失仅影响响应时延——行为指纹 ≤90s 保底，
-    /// §2.1；重启即清无语义损失）。
+    /// 拍读清）。**内存态不持久化**（0.23.26 实证：通知仅 0→1 上升沿 post 一次且
+    /// DarkWake 内可能不触发——快路径不可依赖，行为指纹〔10 拍 = 5 min〕是主路径；
+    /// 重启即清无语义损失）。
     var maintenanceSignalPending = false
     /// 0.23.25 §2.2 maintenance-scoped 读回节奏簿记（周期 10 min + 信号边沿拍立即
     /// 一次；**读尝试即推进**——失败不加速重试，失败周期 10 min 盲区有界，照
     /// topoffState.lastPeriodicReadbackAt 评审 P2-2 先例）。**内存态不持久化**。
     var maintenanceLastReadbackAt: Date?
+    /// 0.23.26 维护充满感知修正：指纹进入配额耗尽的一次性告警闩锁
+    /// （`MaintenanceFullCharge.TickOutcome.entrySuppressed` 上升沿 warn 一次；内存态
+    /// 不持久化——重启最多多一条告警）。
+    var maintenanceEntrySuppressedAnnounced = false
     /// 0.20.2 §2 topoff 诚实性状态持久化（topoff-state.json；路径注入缝照
     /// calibrationStateStore 先例——可测。写入纪律：主锁内 tmp+rename 直写，
     /// 26 平台不生成状态文件）。
@@ -812,7 +818,8 @@ final class DaemonCore: @unchecked Sendable {
         // backend 缺席/采样失败/控制键读取失败臂全部 early-return，钉尾部不可达会
         // 致每 150s 误杀重启循环）。独立小锁与主状态锁无嵌套（HeartbeatWatchdog）。
         tickClockLock.lock()
-        lastTickAt = Date()
+        // 0.23.26 维护充满感知修正：清醒时钟读数——睡眠时长不计入停摆（混入墙钟即睡眠误杀）。
+        lastTickAt = HeartbeatWatchdog.awakeNow()
         tickClockLock.unlock()
         // 0.20 M1a 合盖拒绝闸：合盖状态只读探测（每 tick 一次缓存——DaemonStatus.
         // clamshellClosed 数据源 + 运行中止判定输入；读取失败 → nil 诚实缺席，

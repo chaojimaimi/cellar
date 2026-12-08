@@ -45,10 +45,11 @@ extension DaemonCore {
         // ② 共存 suspected 清零（§1.4）：清零即退出抑制——同拍/外层汇聚路由恢复
         // 域写不被 suspected 吞（`.empty` = suspected=false ∧ 指纹计数归零）。
         calibrationCoexistenceState = CalibrationCoexistence.State.empty
-        // ③ maintenance 退让态清零（0.23.25 全审 P2-①，与 ①同款不对称修复）：
-        // 退让早退臂 return 于域随写卫生之前——窗毕恢复拍域写被吞时退让态不清零
-        // 会使臂①（读回≠100）永不命中、兜底拖到 2h 超时；窗清即退出退让，同拍
-        // 既有链恢复（channelTick 幂等重写 75）。
+        // ③ maintenance 退让态清零（0.23.25 全审 P2-①；0.23.26 语义订正）：0.23.26
+        // 起维护充满退出判据 = 逐拍证据连续 2 拍 clear（MaintenanceFullCharge.
+        // exitEvidence），且推进拍在完全放开窗起始即退出退让态（domainOwnedElsewhere
+        // 惰性臂）——旧注记「退让态不清零会使臂①（读回≠100）永不命中」的前提已
+        // 退役；此处窗清同步清零退让态保留为冗余保险（防未经 tick 推进的旁路残态）。
         maintenanceFullChargeState = MaintenanceFullCharge.State.empty
         maintenanceLastReadbackAt = nil
         switch reason {
