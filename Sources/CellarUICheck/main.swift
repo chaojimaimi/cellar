@@ -11,12 +11,26 @@
 // 前经 sRGB CGContext 白底合成去 alpha（硬事实 8 归一化）。容差判定写死：尺寸
 // 不同=fail；任一通道 |Δ|>2 = 差异像素；差异占比 >0.5% = fail。
 //
-// ⚠️ golden 语言钉死（§3.3 golden=en）：进程启动首行设 AppleLanguages=en。
-// 实测注记订正（2026-12-08 复核——0.23.26 维护充满感知修正批）：本机当前工具链下
-// swift build 形态的语汇文本**按 en 解析**——MaintenanceBanner golden 渲染为英文
-// 文案（0.23.25 入库版即英文，目视图像实证）；本注旧述「资源 bundle 为原始
-// .xcstrings、语汇文本恒为 zh-Hans」已不成立。改任一语言的文案后以 --only 定向
-// regen，并目视核对图像语言；CI 权威渲染环境（macos-26）以 CI 对比结果为准。
+// ⚠️ golden 语言（首行 AppleLanguages=en 钉；§3.3「golden=en」的现状，2026-12-08
+// 按 0.23.26 发版实证二次订正——此前「本机渲染英文即 golden 为英文」的订正取样有偏，
+// 只看了被本机 regen 过的图）：
+// ① CI（macos-26 / Xcode 26.6，唯一权威渲染源）——**已验证结果**：snapshot 与
+//    snapshot-regen job 均已设 AppleLanguages=en（ci.yml），产物语汇仍为 zh-Hans，
+//    即入库 golden 的语汇文本实为 zh-Hans。机制解释沿用 0.23.25 原注（swift build
+//    形态下资源 bundle 为原始 .xcstrings、无 lproj → Foundation 只认开发语言
+//    zh-Hans，en 钉不生效）——bundle 布局未在 CI 直接观测、仅结果已证；SwiftPM
+//    未来编译 xcstrings 后 en 钉应生效，届时经 CI regen 一次并订正本注。
+// ② 本机（macOS 27 工具链）：swift build 把 .xcstrings 编译为 lproj（实证：
+//    .build/out/Intermediates.noindex/Cellar.build/{Debug,Release}/
+//    Cellar_CellarUI-b.build/ 下 en.lproj 与 zh-Hans.lproj 并存、无原始 .xcstrings），
+//    en 钉生效——本机渲染为英文，与入库的中文 golden 逐像素不等。本机约 390 项失败
+//    **主要是语言差**（抽验样张均为中 / 英文文案之差，6 张 MaintenanceBanner 且为
+//    304×39 vs 304×78 的行数差；通过项均为无文本组件）——「文本项全挂、无文本项全
+//    过」的分布本身无法排除叠加的字体栅格差，语言维度统一前不逐一归因、不清零。
+// ③ 结论：golden 只能由 CI `snapshot-regen` job 重生成并入库（gh workflow run CI →
+//    下载 goldens-regen 产物 → 逐个 cmp → 只入库预期差异）。**本机 --regen 的产物不得
+//    入库**——0.23.25 的 6 张 MaintenanceBanner 即本机英文版入库，致 CI 对比 job 红
+//    （304×39 vs 304×78），0.23.26 经 CI 权威重生成修复。
 
 import CellarCore
 import CellarUI
