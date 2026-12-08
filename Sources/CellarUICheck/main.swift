@@ -12,9 +12,11 @@
 // 不同=fail；任一通道 |Δ|>2 = 差异像素；差异占比 >0.5% = fail。
 //
 // ⚠️ golden 语言钉死（§3.3 golden=en）：进程启动首行设 AppleLanguages=en。
-// 实测注记：swift build 形态下资源 bundle 为原始 .xcstrings（无 lproj），Foundation
-// 只认开发语言 zh-Hans——语汇文本恒为 zh-Hans（形态钉死、跨机确定性成立）；
-// en 钉入在 SwiftPM 未来支持 xcstrings 编译后自动生效（届时 regen 一次）。
+// 实测注记订正（2026-12-08 复核——0.23.26 维护充满感知修正批）：本机当前工具链下
+// swift build 形态的语汇文本**按 en 解析**——MaintenanceBanner golden 渲染为英文
+// 文案（0.23.25 入库版即英文，目视图像实证）；本注旧述「资源 bundle 为原始
+// .xcstrings、语汇文本恒为 zh-Hans」已不成立。改任一语言的文案后以 --only 定向
+// regen，并目视核对图像语言；CI 权威渲染环境（macos-26）以 CI 对比结果为准。
 
 import CellarCore
 import CellarUI
