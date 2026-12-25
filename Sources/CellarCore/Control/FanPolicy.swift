@@ -106,8 +106,10 @@ public struct FanPolicy: Codable, Equatable, Sendable {
     public static let cpuSkinHysteresisRangeCentiC = 300...800
 
     /// 校验：任何字段越界 → nil（绝不半合法——与 DaemonPolicy.validated 同纪律，
-    /// 评审 A-2 同型：持久化回流/线格式全程必须经本强校验）。新参数带默认值——
-    /// 既有调用点（PolicyStore.load/mergedPolicy/FanDomain helper）零改动不破编译。
+    /// 评审 A-2 同型：持久化回流/线格式全程必须经本强校验）。三个 v1.11 新参数带
+    /// 默认值**只服务于既有 7 参调用点**（测试 helper 等）——持久化回流路径
+    /// `PolicyStore.load` 必须传全 10 参：默认参在此处即静默丢字段（0.23.27
+    /// 第一批 P1-1：漏传三实参 → daemon 重启静默退回电池温控并回写落盘）。
     public static func validated(
         enabled: Bool,
         strategy: FanStrategy,
@@ -349,12 +351,18 @@ public struct FanStatus: Codable, Equatable, Sendable {
 /// 合理、BE=0，方案 §2.4 条 1）。daemon 风扇状态机与 CLI/doctor 只读探测共用；
 /// 单元测试钉死字节序（防回退 BE 的回归防护）。F0Mn/F0Mx/F0Tg/F0Ac 全部 flt/4B。
 public enum FanSMC {
-    /// 解码 flt LE（字节数 ≠ 4 → nil——调用方按格式不符 fail-visible，不做值格式猜测）。
+    /// 解码 flt LE（字节数 ≠ 4 **或非有限值** → nil——调用方按格式不符 fail-visible，
+    /// 不做值格式猜测）。0.23.27 第一批 P2-6：NaN/±Inf（全 F 等未上电/未填充键的
+    /// 常见位型）此前原样解出，消费点 `Int(x.rounded())` 对非有限值运行时 trap
+    /// （App 状态行 / CLI doctor 六处转换点）——在解码器收口，一处修复覆盖
+    /// daemon 锁存、App 读表、doctor 自读三条链。
     public static func decodeRPM(_ bytes: [UInt8]) -> Float? {
         guard bytes.count == 4 else { return nil }
         let bits = UInt32(bytes[0]) | (UInt32(bytes[1]) << 8)
             | (UInt32(bytes[2]) << 16) | (UInt32(bytes[3]) << 24)
-        return Float(bitPattern: bits)
+        let value = Float(bitPattern: bits)
+        // 0.23.27 第一批 P2-6：非有限值（NaN/±Inf——未上电/未填充键位型）按格式不符 nil。
+        return value.isFinite ? value : nil
     }
 
     /// 解码 flt LE 温度（°C；v1.11 T3 cpuSkin 源专用别名——Ts 系键与转速键同一

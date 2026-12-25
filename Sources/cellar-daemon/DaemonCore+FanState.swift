@@ -66,11 +66,12 @@ struct FanRuntimeState {
     /// 最近成功采样温度（采样失败期间沿用——F 行在温度比较前短路，值不参与判定；
     /// 双扇共享同温）。
     var lastTemperatureC: Double = 0
-    /// CPU 表面温度源探测结论（v1.11 T3；nil = 未探——smcClient 缺席窗口不置
-    /// sticky，下轮重探；true/false = 探测结论 sticky 不回落）。
-    var cpuSkinSupported: Bool?
-    /// CPU 表面温度键（探测命中时记录；nil = 未命中/未探）。
-    var cpuSkinKey: String?
+    /// CPU 表面温度源探测 sticky 收口（0.23.27 第一批 P2-7 三态化：v1.11 T3 原
+    /// cpuSkinSupported / cpuSkinKey 两字段合并为纯值结构 CpuSkinProbeState——
+    /// supported nil = 未决（smcClient 缺席窗口 / 传输类「不确定」≤3 次观察中，
+    /// 不置 sticky 下轮重探）；true = 命中（进程内 sticky 不回落）；false = 已结论
+    /// 机型事实，随 SMC 客户端换代复核一次；key = 探测命中键）。
+    var cpuSkin = FanGuard.CpuSkinProbeState()
     /// 最近一次 CPU 表面温度采样 °C（FanStatus.cpuSkinTempC 载荷；源切换清残留）。
     var lastCpuSkinTempC: Double?
 }

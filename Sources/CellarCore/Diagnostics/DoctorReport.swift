@@ -559,8 +559,11 @@ public enum DoctorReportGenerator {
         } else {
             parts.append("F0Md 读取失败")
         }
-        if let tg = probe.tgRPM {
-            parts.append("F0Tg≈\(Int(tg.rounded()))rpm")
+        // 0.23.27 第一批 P2-6：非有限值已被 decodeRPM 收口，Int(exactly:) 为纵深
+        // ——万一非有限值到此（潜在面）落「读取失败」占位而非运行时 trap；
+        // 有限值路径输出逐字节不变。
+        if let tg = probe.tgRPM, let rpm = Int(exactly: tg.rounded()) {
+            parts.append("F0Tg≈\(rpm)rpm")
         } else {
             parts.append("F0Tg 读取失败")
         }
@@ -601,8 +604,10 @@ public enum DoctorReportGenerator {
                 } else {
                     parts.append("F1Md 读取失败")
                 }
-                if let tg1 = probe.tg1RPM {
-                    parts.append("F1Tg≈\(Int(tg1.rounded()))rpm")
+                // 0.23.27 第一批 P2-6：Int(exactly:) 纵深（同 F0Tg——非有限值落
+                // 读取失败占位，不 trap；有限值输出逐字节不变）。
+                if let tg1 = probe.tg1RPM, let rpm = Int(exactly: tg1.rounded()) {
+                    parts.append("F1Tg≈\(rpm)rpm")
                 } else {
                     parts.append("F1Tg 读取失败")
                 }

@@ -132,9 +132,24 @@ public struct DaemonPolicy: Codable, Equatable, Sendable {
     }
 }
 
+/// 策略载入诊断结论（0.23.27 第一批 P2-5）。load() 的 nil 把三种形态压成一个值，
+/// 调用方无法区分「首次运行」与「用户配置丢失」——四态承载形态，回落值语义不变。
+public enum PolicyLoadOutcome: Equatable, Sendable {
+    /// 载入成功（已过 validated 强校验）。
+    case loaded(DaemonPolicy)
+    /// 文件不存在：首次运行 / 尚未配置——落默认策略属预期。
+    case missing
+    /// 文件在但读不出（权限 / IO / 路径不是普通文件）。
+    case unreadable(detail: String)
+    /// 可读但不可用：JSON 解码失败，或字段值域非法（强校验拒整包）。
+    case invalid(detail: String)
+}
+
 /// 策略持久化（policy.json 原子写 + 校验式读）。
 ///
 /// - 读：文件缺失 / 非 JSON / 解码成功但 `validated == nil` → nil（调用方落默认策略）。
+///   0.23.27 第一批 P2-5：需区分「缺失 / 读不出 / 非法」三形态时用 `loadOutcome()`
+///  （本类型 `load()` 为其薄包装，既有调用点零改动）。
 /// - 写：同目录临时文件（0644）+ rename（原子替换）；父目录由安装器保证 root:wheel 0755。
 public struct PolicyStore: Sendable {
     public let url: URL
@@ -153,13 +168,41 @@ public struct PolicyStore: Sendable {
     /// daemon 重启/SIGHUP 后自动放电开关静默复位（持久化回流完整性）。
     /// ⚠️ Phase 5 v1.1 F-1 扩面：`fan` 语义非法（阈值越界等）→ **整包 nil**——
     /// 绝不回落半合法风扇配置（FanGuard 决策建立在越界语义上），与 A-2 同纪律。
+    /// 0.23.27 第一批 P2-5：本函数为 `loadOutcome()` 的薄包装（签名与返回语义
+    /// 不变——SIGHUP `reloadPolicy` 等既有调用点零改动）。
     public func load() -> DaemonPolicy? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        guard let decoded = try? JSONDecoder().decode(DaemonPolicy.self, from: data) else {
-            return nil
+        if case .loaded(let policy) = loadOutcome() { return policy }
+        return nil
+    }
+
+    /// 诊断式载入（0.23.27 第一批 P2-5）：四态区分「文件不存在（missing——首次
+    /// 运行属预期）」「读不出（unreadable——权限/IO）」「可读但不可用（invalid——
+    /// JSON 损坏或值域越界，强校验拒整包）」与成功。回落值语义不变（仍由调用方
+    /// 落 `DaemonPolicy.default`）——只提升可见性，调用方按形态分级可见化。
+    public func loadOutcome() -> PolicyLoadOutcome {
+        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch {
+            return .unreadable(detail: error.localizedDescription)
         }
+        guard let decoded = try? JSONDecoder().decode(DaemonPolicy.self, from: data) else {
+            return .invalid(detail: "JSON 解码失败（文件损坏或字段类型错乱）")
+        }
+        guard let policy = Self.decodeValidated(decoded) else {
+            return .invalid(detail: "字段值域非法（强校验拒绝整包）")
+        }
+        return .loaded(policy)
+    }
+
+    /// 解码后校验：原 load() 校验体**原样迁入**（0.23.27 第一批 P2-5 拆分只为
+    /// 载入形态可见化——校验纪律、日志文案逐字保留，零语义改动）。
+    private static func decodeValidated(_ decoded: DaemonPolicy) -> DaemonPolicy? {
         let fan: FanPolicy?
         if let decodedFan = decoded.fan {
+            // 0.23.27 第一批 P1-1：此前漏传三实参，默认参 = battery/5500/400，
+            // daemon 重启静默退回电池温控并回写落盘（持久化回流路径必须传全 10 参）。
             guard let validatedFan = FanPolicy.validated(
                 enabled: decodedFan.enabled,
                 strategy: decodedFan.strategy,
@@ -167,7 +210,10 @@ public struct PolicyStore: Sendable {
                 releaseHysteresisCentiC: decodedFan.releaseHysteresisCentiC,
                 speedPercent: decodedFan.speedPercent,
                 stage2Percent: decodedFan.stage2Percent,
-                stage2RiseCentiC: decodedFan.stage2RiseCentiC
+                stage2RiseCentiC: decodedFan.stage2RiseCentiC,
+                temperatureSource: decodedFan.temperatureSource,
+                cpuSkinThresholdCentiC: decodedFan.cpuSkinThresholdCentiC,
+                cpuSkinHysteresisCentiC: decodedFan.cpuSkinHysteresisCentiC
             ) else { return nil }
             fan = validatedFan
         } else {

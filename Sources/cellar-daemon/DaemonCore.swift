@@ -242,17 +242,32 @@ final class DaemonCore: @unchecked Sendable {
         var events: [LogEvent] = []
 
         lock.lock()
-        if let loaded = policyStore.load() {
+        // 0.23.27 第一批 P2-5：载入形态四态分流——「文件在却载不进」= 用户配置
+        // 丢失（回落 80 可能高于用户原上限），error 级 + daemon.log 落盘；不再与
+        // 「首次运行缺失」共用一条 info（对照：SIGHUP 重载路径同为 error 级）。
+        switch policyStore.loadOutcome() {
+        case .loaded(let loaded):
             applyPolicyLocked(loaded, events: &events)
             events.append(LogEvent(
                 category: .lifecycle, level: .info,
                 message: "已载入策略：mode=\(loaded.mode) upper=\(loaded.upperLimit) hys=\(loaded.hysteresis)"
             ))
-        } else {
+        case .missing:
+            // 首次运行 / 尚未配置：默认策略属预期（info 级不变）。
             events.append(LogEvent(
                 category: .lifecycle, level: .info,
-                message: "policy.json 缺失或非法，使用默认策略（active 80/2）"
+                message: "policy.json 不存在（首次运行或尚未配置），使用默认策略（active 80/2）"
             ))
+        case .unreadable(let detail), .invalid(let detail):
+            // 0.23.27 第一批 P2-5：error + daemon.log 落盘（锁内直写，照崩溃恢复
+            // 先例 :335）。回落值语义不变（B6：仍是默认策略 active 80/2）。
+            let line = "policy.json 存在但无法载入（\(detail)）——已回落默认策略 active 80/2；"
+                + "若原上限低于 80 请重新设置上限"
+            events.append(LogEvent(
+                category: .lifecycle, level: .error,
+                message: line
+            ))
+            Self.persistLog(line)
         }
 
         // Phase 5 v1.4：校准运行时状态载入（缺失/损坏 → 空状态容错；此后全部经
@@ -1327,7 +1342,8 @@ final class DaemonCore: @unchecked Sendable {
         controller.updatePolicy(limit)
     }
 
-    /// 持久化当前策略（失败仅记日志——内存策略继续生效；SIGHUP 重读会回落磁盘旧值）。
+    /// 持久化当前策略（失败记日志 + 落 daemon.log——内存策略继续生效；SIGHUP
+    /// 重读/守护进程重启会回落磁盘旧值）。
     /// ⚠️ 可见性：Phase 5 v1.1 起 internal——setFanConfig 持久化风扇策略复用本方法。
     func persistPolicyLocked(events: inout [LogEvent]) {
         do {
@@ -1337,10 +1353,16 @@ final class DaemonCore: @unchecked Sendable {
                 message: "策略已持久化：mode=\(policy.mode) upper=\(policy.upperLimit) hys=\(policy.hysteresis)"
             ))
         } catch {
+            // 0.23.27 第一批 P2-9：此前只进 os_log（emit 不落 daemon.log）且调用方
+            // 照常拿到成功回包——用户设置「内存生效、未落盘」，daemon 重启后静默
+            // 回到旧值而无迹可循。补文件通道（Self.persistLog 自带锁，锁内调用照
+            // 崩溃恢复先例）+ 后果明示。每次失败一行（用户动作驱动，有界，不去重）。
+            let line = "策略持久化失败（内存策略继续生效，守护进程重启后将回落到磁盘旧值）：\(error)（path=\(policyStore.url.path)）"
             events.append(LogEvent(
                 category: .lifecycle, level: .error,
-                message: "策略持久化失败：\(error)"
+                message: line
             ))
+            Self.persistLog(line)
         }
     }
 

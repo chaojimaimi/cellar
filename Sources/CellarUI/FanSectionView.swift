@@ -315,7 +315,9 @@ public struct FanSectionView: View {
         case .probing: return CellarL10n.s("fan.status.probing")
         case .automatic: return CellarL10n.s("fan.status.automatic")
         case .boost:
-            let rpm = targetRPM.map { "\(Int($0.rounded()))" } ?? "?"
+            // 0.23.27 第一批 P2-6：Int(exactly:) 纵深——非有限值落 `?` 占位而非
+            // 运行时 trap（有限值路径输出逐字节不变）。
+            let rpm = targetRPM.flatMap { Int(exactly: $0.rounded()) }.map { "\($0)" } ?? "?"
             return CellarL10n.s("fan.status.boost", rpm)
         case .hold: return CellarL10n.s("fan.status.hold")
         case .degraded: return CellarL10n.s("fan.status.degraded")

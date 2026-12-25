@@ -266,8 +266,11 @@ public struct StatusLineView: View {
     /// 显式 verbatim Text**；来源小字 caption2 + tertiaryText。
     @ViewBuilder
     private func fanValueText(rpm: Double) -> some View {
-        let rpmText = CellarNumericFormat.grouped(Int(rpm.rounded()))
-            + " " + CellarL10n.s("dashboard.unit.rpm")
+        // 0.23.27 第一批 P2-6：Int(exactly:) 纵深——非有限值（NaN/±Inf）落 `?`
+        // 占位而非运行时 trap（decodeRPM 已在解码器收口，此为第二道防线）；
+        // 有限值路径输出逐字节不变。
+        let rpmText = Int(exactly: rpm.rounded())
+            .map { CellarNumericFormat.grouped($0) + " " + CellarL10n.s("dashboard.unit.rpm") } ?? "?"
         if rpm == 0 {
             if let fanSource {
                 HStack(spacing: 4) {

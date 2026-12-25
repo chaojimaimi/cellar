@@ -207,7 +207,9 @@ struct StatusCommand: ParsableCommand {
         case .probing: return "探测中"
         case .automatic: return "自动"
         case .boost:
-            let rpm = fan.targetRPM.map { "\(Int($0.rounded()))" } ?? "?"
+            // 0.23.27 第一批 P2-6：Int(exactly:) 纵深——非有限值落 `?` 占位而非
+            // 运行时 trap（有限值路径输出逐字节不变）。
+            let rpm = fan.targetRPM.flatMap { Int(exactly: $0.rounded()) }.map { "\($0)" } ?? "?"
             return "加速中 →\(rpm)rpm"
         case .hold: return "保持"
         case .degraded: return "已暂停介入（采样异常）"

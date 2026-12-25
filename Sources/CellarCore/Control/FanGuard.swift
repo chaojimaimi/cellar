@@ -17,6 +17,9 @@ public enum FanGuard {
     public static let sampleFailureLimit = 3
     /// 冲突漂移阈值（方案 §5.3）：写后回读 ≠ 写入值 ≥2 次 → 冲突 + 会话内暂停。
     public static let conflictDriftTicks = 2
+    /// 「不确定」连续上限（0.23.27 第一批 P2-7）：达限即结论 false（bounded——防
+    /// 传输故障期无限重探：探测在主锁内的 status 组装路径上执行）。
+    public static let cpuSkinProbeInconclusiveLimit = 3
 
     /// 生效阈值（v1.11 T3 双域分流唯一实现）：battery → thresholdCentiC（battery
     /// 域，值零回归）/ cpuSkin → cpuSkinThresholdCentiC。decide 3 处 + targetRPM
@@ -187,5 +190,65 @@ public enum FanGuard {
         default:
             return false
         }
+    }
+
+    /// cpuSkin 温度源探测的 sticky 收口状态（纯值类型，0.23.27 第一批 P2-7——
+    /// 直测面；daemon 持有于 FanRuntimeState.cpuSkin）。
+    /// 语义：supported nil = 未决（含「不确定」观察中）；true = 进程内 sticky 不回落；
+    /// false = 已结论——随 SMC 客户端换代复核一次（B7：sticky 只放宽这一处）。
+    public struct CpuSkinProbeState: Equatable, Sendable {
+        /// nil = 未决；true / false = 已结论。
+        public private(set) var supported: Bool? = nil
+        /// 探测命中键（supported == true 时非 nil）。
+        public private(set) var key: String? = nil
+        /// 连续「不确定」次数（任一确定结论即清零）。
+        public private(set) var inconclusiveCount = 0
+        /// 最近一次 false 结论作出时的 SMC 客户端代际（-1 = 尚无 false 结论）。
+        public private(set) var falseGeneration = -1
+        public init() {}
+
+        /// SMC 客户端换代复核：上一代客户端上得出的「不支持」不复用。同代 /
+        /// 结论为 true → false 零副作用（true 恒 sticky——B7 只放宽 false 一处）。
+        /// 返回值 = 是否发生了复核重置（调用方可记日志面）。
+        @discardableResult
+        public mutating func revalidateAfterClientRebuild(generation: Int) -> Bool {
+            guard supported == false, falseGeneration != generation else { return false }
+            supported = nil; key = nil; inconclusiveCount = 0
+            return true
+        }
+
+        /// 推进一次探测结论（调用方仅在 supported == nil 时调用）。
+        public mutating func advance(_ outcome: CpuSkinProbeOutcome, generation: Int) {
+            switch outcome {
+            case .found(let foundKey):
+                key = foundKey; supported = true; inconclusiveCount = 0
+            case .notSupported:
+                concludeUnsupported(generation: generation)
+            case .inconclusive:
+                inconclusiveCount += 1
+                if inconclusiveCount >= FanGuard.cpuSkinProbeInconclusiveLimit {
+                    concludeUnsupported(generation: generation)
+                }
+            }
+        }
+
+        /// false 收口（notSupported 直达 / inconclusive 达限）：清计数与键，
+        /// 记代际供换代复核。
+        private mutating func concludeUnsupported(generation: Int) {
+            key = nil; supported = false; inconclusiveCount = 0
+            falseGeneration = generation
+        }
+    }
+
+    /// facts 探测时机（0.23.27 第一批 P2-8）。能力已判不可用的扇：decided B 行
+    /// 先于 facts 短路，探测结果不参与任何判定——不重探（零 SMC 流量、零重复
+    /// 报错；此前 `.unavailable` 恒非 boost → 每 10s 重探、类型/尺寸不符路径每
+    /// tick 一条 error）。能力只经开关翻转重置（setFanConfig → .unverified），
+    /// 届时探测自然恢复。
+    public static func shouldProbeFacts(
+        capability: FanCapability, boostActive: Bool, factsProbeGeneration: Int, clientGeneration: Int
+    ) -> Bool {
+        if capability == .unavailable { return false }
+        return !boostActive || factsProbeGeneration != clientGeneration   // 既有语义原样
     }
 }

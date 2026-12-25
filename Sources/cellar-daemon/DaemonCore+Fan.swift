@@ -70,7 +70,7 @@ extension DaemonCore {
             // 线值 Int 化（0/1 小值域——wireValue UInt64 安全收窄）。
             temperatureSource: Int(FanWire.wireValue(fanPolicy.temperatureSource)),
             cpuSkinTempC: fanState.lastCpuSkinTempC,
-            cpuSkinSupported: fanState.cpuSkinSupported,
+            cpuSkinSupported: fanState.cpuSkin.supported,
             cpuSkinThresholdCentiC: fanPolicy.cpuSkinThresholdCentiC,
             cpuSkinHysteresisCentiC: fanPolicy.cpuSkinHysteresisCentiC,
             secondFanPresent: secondPresent,
@@ -82,24 +82,25 @@ extension DaemonCore {
 
     // MARK: - CPU 表面温度源（v1.11 T3 双源；惰性探测 sticky）
 
-    /// CPU 表面温度源惰性探测（D-3c）：首次访问执行，结论 sticky 于 FanRuntimeState
-    /// （supported nil = 未探——smcClient 缺席窗口不置 sticky，照 probeFanFactsLocked
-    /// 「置 nil 不 sticky、下轮重探」先例，区分「未探」与「探而不中」；true/false =
-    /// 探测结论，进程内不回落）。探测序列/值域门全权委托共享 CpuSkinSensor.probe
-    /// （0.18 T5 D-5b 共享化——与 App 层单一真相，R-4）；首个命中记 cpuSkinKey，
-    /// 全不命中 → supported=false（setFan 选 cpuSkin 前置拒绝 fail-visible）。
+    /// CPU 表面温度源惰性探测（D-3c）：首次访问执行。0.23.27 第一批 P2-7 三态
+    /// 收口（sticky 语义由 FanGuard.CpuSkinProbeState 承载）：supported nil = 未决
+    ///（smcClient 缺席窗口不置 sticky，下轮重探——照 probeFanFactsLocked「置 nil
+    /// 不 sticky、下轮重探」先例；传输类「不确定」≤3 次内同不结论、有界重试）；
+    /// true = 命中，进程内 sticky 不回落；false = 已结论机型事实，随 SMC 客户端
+    /// 换代（clientGeneration 递增）复核一次。探测序列/分类口径全权委托共享
+    /// CpuSkinSensor.probeOutcome（0.18 T5 D-5b 共享化——与 App 层单一真相，R-4）。
     /// 静默设计：本函数被锁内组装路径（buildStatusLocked 全调用面）调用，无 emit
     /// 面——探测结论经 FanStatus.cpuSkinSupported / doctor / setFan 拒绝文案三面
     /// 可见化，非静默吞失败（探测结论本身即输出）。
     func ensureCpuSkinProbeLocked() {
-        guard fanState.cpuSkinSupported == nil else { return }
+        // 0.23.27 第一批 P2-7：传输类故障不下结论（有界重试）；false 结论随 SMC
+        // 客户端换代复核。客户端守卫前置于换代复核——复核清空与重探在同一把锁
+        // 内连续完成，wire 上不出现滞留性 nil 窗口（不确定窗内的 nil 为已登记取舍）。
         guard let client = smcClient else { return }
-        if let key = CpuSkinSensor.probe(connection: client) {
-            fanState.cpuSkinKey = key
-            fanState.cpuSkinSupported = true
-        } else {
-            fanState.cpuSkinSupported = false
-        }
+        fanState.cpuSkin.revalidateAfterClientRebuild(generation: fanState.clientGeneration)
+        guard fanState.cpuSkin.supported == nil else { return }
+        fanState.cpuSkin.advance(CpuSkinSensor.probeOutcome(connection: client),
+                                 generation: fanState.clientGeneration)
     }
 
     // MARK: - setFan XPC（方案 §8）
@@ -131,7 +132,7 @@ extension DaemonCore {
         // cpuSkin 前置拒绝（v1.11 T3 fail-visible：探测结论 sticky false → 错误原文
         // 经 XPC errorReply 透传 App 上屏；探测未决（nil——后端缺席窗口）不拒绝，
         // 由 tick 采样 degraded 路径兜底，不误判「不支持」）。
-        if merged.temperatureSource == .cpuSkin, fanState.cpuSkinSupported == false {
+        if merged.temperatureSource == .cpuSkin, fanState.cpuSkin.supported == false {
             events.append(LogEvent(
                 category: .control, level: .error,
                 message: "setFan 拒绝：本机不支持 CPU 表面温度源（Ts 键探测未命中）"
@@ -216,7 +217,7 @@ extension DaemonCore {
         //    degraded）——两源共用同一 degraded 机制，R-5 不发明新分支；采样一次
         //    双扇共享——D1 同温同策略）：
         //    battery → BatterySnapshot.temperatureC（与充电热暂停同源，现状零变化）；
-        //    cpuSkin → SMC 读 cpuSkinKey（Ts flt 值即 °C，LE 解码直入 °C 口径——
+        //    cpuSkin → SMC 读 cpuSkin.key（Ts flt 值即 °C，LE 解码直入 °C 口径——
         //    阈值比较统一 °C，与 battery 路径同单位）。探测未命中/客户端缺席按
         //    keyNotFound 抛入 catch（机型事实语义，与采样失败同通道计数降级）。
         var temperatureC = fanState.lastTemperatureC
@@ -225,8 +226,8 @@ extension DaemonCore {
             case .battery:
                 temperatureC = try monitor.snapshot().temperatureC
             case .cpuSkin:
-                guard let client = smcClient, let key = fanState.cpuSkinKey else {
-                    throw SMCError.keyNotFound(fanState.cpuSkinKey ?? "Ts0C")
+                guard let client = smcClient, let key = fanState.cpuSkin.key else {
+                    throw SMCError.keyNotFound(fanState.cpuSkin.key ?? "Ts0C")
                 }
                 // 读值同换共享 CpuSkinSensor.read（0.18 T5 D-5b；°C 口径与 battery
                 // 路径同单位）。共享 read 非抛（nil = 键缺席/传输故障/尺寸≠4）→
@@ -297,8 +298,15 @@ extension DaemonCore {
         //    每 tick 重探；boost 期用缓存，SMCClient 重建（clientGeneration 递增）
         //    后失效重探。类型/尺寸/值语义与预期不符 → fail-visible +
         //    capability=unavailable（方案 §4.1 红线：不做值格式猜测）。
-        if fanState.slots[index].factsProbeGeneration != fanState.clientGeneration
-            || !fanState.slots[index].boostActive {
+        //    0.23.27 第一批 P2-8：时机判定纯函数化（FanGuard.shouldProbeFacts）——
+        //    能力已判 unavailable 的扇 decided B 行先于 facts 短路，不重探（零
+        //    SMC 流量、零重复报错；重置唯一通道 = setFanConfig 开关翻转重探）。
+        if FanGuard.shouldProbeFacts(
+            capability: fanState.slots[index].capability,
+            boostActive: fanState.slots[index].boostActive,
+            factsProbeGeneration: fanState.slots[index].factsProbeGeneration,
+            clientGeneration: fanState.clientGeneration
+        ) {
             probeFanFactsLocked(index: index, events: &events)
             // boost 期探测失败 → 立即释放该扇，不盲维持（方案 §5.1 不变量注记）。
             if fanState.slots[index].boostActive && fanState.slots[index].facts == nil {

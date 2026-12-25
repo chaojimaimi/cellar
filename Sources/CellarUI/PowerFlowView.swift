@@ -90,8 +90,10 @@ public struct PowerFlowView: View {
     private func fanPanelWord(_ fan: FanStatus) -> String {
         switch fan.state {
         case .boost:
-            if let target = fan.targetRPM {
-                return CellarL10n.s("fan.panel.boost", "\(Int(target.rounded()))")
+            // 0.23.27 第一批 P2-6：Int(exactly:) 纵深——非有限值落下方 `?` 兜底
+            //（有限值路径输出逐字节不变）。
+            if let target = fan.targetRPM, let rpm = Int(exactly: target.rounded()) {
+                return CellarL10n.s("fan.panel.boost", "\(rpm)")
             }
             return CellarL10n.s("fan.panel.boost", "?")
         case .hold:
