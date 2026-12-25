@@ -1207,6 +1207,21 @@ private func runSnapshot(regenerate: Bool, onlyPrefixes: [String] = []) -> Int32
         }
     var failures: [String] = []
     var passed = 0
+    if !regenerate {
+        // 0.23.27 第一批 P2-6：非有限转速防崩自检先行于 golden 循环（--regen 不
+        // 执行）。修复前 `Int(x.rounded())` 对非有限值运行时 trap——进程崩溃即本
+        // 自检红的形态；修复后 Int(exactly:) 落 `?` 占位，渲染不中断。
+        // 三个临时 case 不入 buildCases、不写 golden、不计入下方「快照对比 N/M」
+        // 计数（分子分母都不动）。
+        let selfCheckFailures = runNonFiniteRPMSelfCheck()
+        if selfCheckFailures.isEmpty {
+            print("✓ 非有限转速防崩自检（3 例，零 golden）")
+        } else {
+            for failure in selfCheckFailures {
+                failures.append("非有限转速防崩自检：\(failure)")
+            }
+        }
+    }
     for testCase in cases {
         let url = goldensDir.appendingPathComponent("\(testCase.name).png")
         guard let rendered = renderFlattened(testCase) else {
@@ -1244,6 +1259,75 @@ private func runSnapshot(regenerate: Bool, onlyPrefixes: [String] = []) -> Int32
         return 1
     }
     return 0
+}
+
+// MARK: - 模式：非有限转速防崩自检（0.23.27 第一批 P2-6，零 golden）
+
+/// 非有限转速（NaN/±Inf）防崩自检（方案 §2.3(c)）：三个临时 SnapshotCase 各渲染
+/// 一次，覆盖六处转换点里 App 侧可达的三条渲染链——StatusLineView（App 自读
+/// SMC 直入）/ PowerFlowView（daemon 回包）/ FanSectionView（daemon 回包）。
+/// 构造要点：PowerFlowView 形参名是 `fanStatus:`，且 `enabled: true` 必传——风扇
+/// 行有 `fan.enabled ∧ state ∈ {boost, hold}` 门控，传 false 则风扇行不渲染、自检
+/// 假绿。返回失败清单（空 = 通过；trap = 进程崩溃，CI 非零退出即红的形态）。
+@MainActor
+private func runNonFiniteRPMSelfCheck() -> [String] {
+    // StatusLine 夹具照 StatusLine_thirdRow 形态（充电 + 第三行三格可见），换入
+    // 非有限转速（fanLRPM: .nan / fanRRPM: .infinity）。
+    let statusSnapshot = makeSnapshot(
+        percent: 85, isCharging: true, externalConnected: true,
+        amperageMA: -1_800,
+        adapter: ["Watts": 96, "AdapterVoltage": 20_150, "Current": 4_770,
+                  "Name": "96W USB-C Power Adapter", "Description": "adapter",
+                  "IsWireless": false])
+    let probeCases: [SnapshotCase] = [
+        SnapshotCase(
+            name: "SelfCheck_NonFiniteRPM_StatusLine", width: 304, height: nil,
+            style: .native, scheme: .light
+        ) {
+            AnyView(wrap(.native, .light) {
+                StatusLineView(
+                    snapshot: statusSnapshot, tempPauseActive: false,
+                    cpuSkinTempC: 47.1, fanLRPM: .nan, fanRRPM: .infinity
+                )
+                .frame(width: 304, alignment: .leading)
+            })
+        },
+        SnapshotCase(
+            name: "SelfCheck_NonFiniteRPM_PowerFlow", width: 304, height: nil,
+            style: .native, scheme: .light
+        ) {
+            AnyView(wrap(.native, .light) {
+                PowerFlowView(
+                    kind: .charging,
+                    fanStatus: FanStatus(
+                        enabled: true, strategy: .constantSpeed, state: .boost,
+                        targetRPM: .infinity, currentRPM: nil, thresholdCentiC: 3700,
+                        conflictFlag: false)
+                )
+                .frame(width: 304, alignment: .leading)
+            })
+        },
+        SnapshotCase(
+            name: "SelfCheck_NonFiniteRPM_FanSection", width: 304, height: nil,
+            style: .native, scheme: .light
+        ) {
+            AnyView(wrap(.native, .light) {
+                FanSectionView(
+                    fan: FanStatus(
+                        enabled: true, strategy: .constantSpeed, state: .boost,
+                        targetRPM: .nan, currentRPM: nil, thresholdCentiC: 3700,
+                        conflictFlag: false),
+                    onApply: { _, _ in }, currentTempC: 31.0)
+            })
+        },
+    ]
+    var failures: [String] = []
+    for testCase in probeCases {
+        if renderFlattened(testCase) == nil {
+            failures.append("\(testCase.name)：渲染返回 nil")
+        }
+    }
+    return failures
 }
 
 // MARK: - 模式：--l10n 门禁（评审 P1-6）
