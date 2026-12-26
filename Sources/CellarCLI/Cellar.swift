@@ -15,8 +15,9 @@ struct Cellar: ParsableCommand {
         // daemon 诊断混淆，评审 F-3 同款核对依据）。0.23.25：维护充满退让批
         // （daemon 行为/协议变更——wire 追加 maintenanceFullChargeActive）；0.23.26：
         // 维护充满感知修正批（daemon 行为变更——wire 零 schema 变化）；0.23.27：
-        // 深审第一批静默失效修复批（daemon 行为变更——wire 零 schema 变化）。
-        version: "0.23.27-alpha",
+        // 深审第一批静默失效修复批（daemon 行为变更——wire 零 schema 变化）；0.23.28：
+        // 深审第二批睡眠钩子放行安全 + 风扇 Md=3 判读批（daemon 行为变更——wire 零 schema 变化）。
+        version: "0.23.28-alpha",
         subcommands: [
             StatusCommand.self,
             DoctorCommand.self,
