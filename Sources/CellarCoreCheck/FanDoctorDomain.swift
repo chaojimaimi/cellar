@@ -41,7 +41,8 @@ func runFanDoctorScenarios() {
         check(checkItem?.status == .pass && checkItem?.detail.contains("F0Md=0") == true,
               "医生风-2", "键在位 + F0Md=0 → PASS（现态可见化：Tg≈1350rpm）")
     }
-    // 医生风-3：F0Md≠0（疑似残留）→ WARN（异常现态可见化——§6.5 残留窗口收口佐证）。
+    // 医生风-3：F0Md=1（daemon 写入的解锁值——疑似残留）→ WARN（异常现态可见化——
+    // §6.5 残留窗口收口佐证；0.23.28 审核修订：残留检查对 0x01 仍写 0，「可重启清理」指引保留）。
     do {
         let inputs = DoctorInputs(
             isRoot: true, smcConnected: true,
@@ -56,8 +57,10 @@ func runFanDoctorScenarios() {
         )
         let report = DoctorReportGenerator.generate(inputs)
         let checkItem = report.checks.first { $0.name == "风扇控制" }
-        check(checkItem?.status == .warn && checkItem?.detail.contains("F0Md=1") == true,
-              "医生风-3", "F0Md=1（非系统自动）→ WARN（显式提示，不静默）")
+        check(checkItem?.status == .warn && checkItem?.detail.contains("F0Md=1") == true
+                  && checkItem?.detail.contains("疑似残留") == true
+                  && checkItem?.detail.contains("可重启清理") == true,
+              "医生风-3", "F0Md=1（daemon 写入的解锁值——疑似残留）→ WARN，且保留「可重启清理」指引（残留检查对 0x01 仍写 0）")
     }
     // 医生风-4：核心键缺失 → INFO（本机不支持属预期，非健康失败）。
     do {
@@ -96,5 +99,88 @@ func runFanDoctorScenarios() {
         let checkItem = report.checks.first { $0.name == "风扇控制" }
         check(checkItem?.status == .info && checkItem?.detail.contains("策略介入中") == true,
               "医生风-5", "配置开启 + F0Md=1 → INFO（合法介入态，非残留）")
+    }
+    // 医生风-6（0.23.28 第二批 Md=3）：停转态 + 配置开启 → PASS「系统停转态——低温静息」，
+    // 不再被误标「策略介入中」（Md=3 是 GA 固件风扇停转态，非 daemon 介入）。
+    do {
+        let inputs = DoctorInputs(
+            isRoot: true, smcConnected: true,
+            probe: .detected(name: "tahoe", keyNames: ["CHTE"]),
+            chargingEnabled: false, chargingError: nil,
+            snapshot: nil, snapshotError: nil,
+            conflict: ConflictScanResult(exact: [], generic: []),
+            fanProbe: FanDoctorProbe(
+                keysPresent: ["F0Tg", "F0Md", "F0Ac", "F0Mn", "F0Mx"],
+                mdValue: 3, tgRPM: 0,
+                config: FanStatus(
+                    enabled: true, strategy: .constantSpeed, state: .off,
+                    targetRPM: nil, currentRPM: nil, thresholdCentiC: 3700, conflictFlag: false
+                )
+            )
+        )
+        let report = DoctorReportGenerator.generate(inputs)
+        let checkItem = report.checks.first { $0.name == "风扇控制" }
+        check(checkItem?.status == .pass && checkItem?.detail.contains("系统停转态") == true
+                  && checkItem?.detail.contains("策略介入中") == false,
+              "医生风-6", "配置开启 + F0Md=3 → PASS（系统停转态——低温静息，不误标策略介入中）")
+    }
+    // 医生风-7（0.23.28 第二批 Md=3）：停转态 + 无配置 → PASS（修复前为 WARN「疑似残留」）。
+    do {
+        let inputs = DoctorInputs(
+            isRoot: true, smcConnected: true,
+            probe: .detected(name: "tahoe", keyNames: ["CHTE"]),
+            chargingEnabled: false, chargingError: nil,
+            snapshot: nil, snapshotError: nil,
+            conflict: ConflictScanResult(exact: [], generic: []),
+            fanProbe: FanDoctorProbe(
+                keysPresent: ["F0Tg", "F0Md", "F0Ac", "F0Mn", "F0Mx"],
+                mdValue: 3, tgRPM: 0, config: nil
+            )
+        )
+        let report = DoctorReportGenerator.generate(inputs)
+        let checkItem = report.checks.first { $0.name == "风扇控制" }
+        check(checkItem?.status == .pass && checkItem?.detail.contains("疑似残留") == false,
+              "医生风-7", "无配置 + F0Md=3 → PASS（修复前 WARN 疑似残留——系统态不再误报）")
+    }
+    // 医生风-8（0.23.28 第二批 Md=3）：其它非 0 值（2）→ 仍 WARN（显式化不变），但不再承诺
+    // 「可重启清理」（审核修订：残留检查对未知值不写 0——指引须与行为一致）。
+    do {
+        let inputs = DoctorInputs(
+            isRoot: true, smcConnected: true,
+            probe: .detected(name: "tahoe", keyNames: ["CHTE"]),
+            chargingEnabled: false, chargingError: nil,
+            snapshot: nil, snapshotError: nil,
+            conflict: ConflictScanResult(exact: [], generic: []),
+            fanProbe: FanDoctorProbe(
+                keysPresent: ["F0Tg", "F0Md", "F0Ac", "F0Mn", "F0Mx"],
+                mdValue: 2, tgRPM: 0, config: nil
+            )
+        )
+        let report = DoctorReportGenerator.generate(inputs)
+        let checkItem = report.checks.first { $0.name == "风扇控制" }
+        check(checkItem?.status == .warn && checkItem?.detail.contains("F0Md=2") == true
+                  && checkItem?.detail.contains("可重启清理") == false
+                  && checkItem?.detail.contains("非守护进程写入") == true,
+              "医生风-8", "无配置 + F0Md=2 → WARN（仍显式化），但不再承诺「可重启清理」（残留检查对未知值不写 0）")
+    }
+    // 医生风-9（0.23.28 第二批 Md=3）：第二扇停转态 → PASS 且 F1 行「系统停转态」（F0=0 不受影响）。
+    do {
+        let inputs = DoctorInputs(
+            isRoot: true, smcConnected: true,
+            probe: .detected(name: "tahoe", keyNames: ["CHTE"]),
+            chargingEnabled: false, chargingError: nil,
+            snapshot: nil, snapshotError: nil,
+            conflict: ConflictScanResult(exact: [], generic: []),
+            fanProbe: FanDoctorProbe(
+                keysPresent: ["F0Tg", "F0Md", "F0Ac", "F0Mn", "F0Mx"],
+                mdValue: 0, tgRPM: 1350, config: nil,
+                keys1Present: ["F1Tg", "F1Md"],
+                md1Value: 3, tg1RPM: 0
+            )
+        )
+        let report = DoctorReportGenerator.generate(inputs)
+        let checkItem = report.checks.first { $0.name == "风扇控制" }
+        check(checkItem?.status == .pass && checkItem?.detail.contains("F1Md=3（系统停转态") == true,
+              "医生风-9", "F0Md=0 + F1Md=3 → PASS（第二扇停转态——低温静息，非残留）")
     }
 }

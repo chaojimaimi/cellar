@@ -7,7 +7,7 @@
 //   4. 信号：先 signal(SIG, SIG_IGN) 再建 DispatchSourceSignal（评审 C-4）；
 //      SIGTERM/SIGINT → restoreAndExit；SIGHUP → 重读 policy（不退出）
 //   5. 30 秒心跳（主 RunLoop CFRunLoopTimer）
-//   6. 电源通知（IORegisterForSystemPower + 主 RunLoop source；逐消息 ack 纪律，评审 D-1）
+//   6. 电源通知（IORegisterForSystemPower + 独立线程 RunLoop source；有界等待后放行——放行不等待 SMC / 主锁 / 主 RunLoop，0.23.28 第二批 P1-3）
 //   7. CFRunLoopRun()
 //
 // 本文件是纯装配：全部状态操作经 DaemonCore 加锁方法，os_log 在锁外（生命周期日志在此层）。
@@ -22,7 +22,7 @@ import CellarCore
 
 // MARK: - 全局桥（C 回调/信号处理器经此访问单一属主）
 
-/// 非隔离全局：仅在主线程装配后由 C 回调/定时器读取；DaemonCore 内部有锁，读取本身无数据竞争面。
+/// 非隔离全局：仅在主线程装配后由 C 回调/定时器读取（电源回调线程在装配之后才启动——注册晚于赋值）；DaemonCore 内部有锁，读取本身无数据竞争面。
 nonisolated(unsafe) private var daemonCore: DaemonCore?
 
 /// 系统电源根端口（IORegisterForSystemPower 返回；⚠️ 强引用防释放——释放后电源回调全部失效）。
@@ -36,6 +36,11 @@ nonisolated(unsafe) private var daemonLockFD: Int32 = -1
 
 /// 0.20.1 §2.2 心跳 watchdog 定时器强引用（释放即失效）。
 nonisolated(unsafe) private var watchdogTimer: DispatchSourceTimer?
+
+/// 睡眠工作串行队列（0.23.28 第二批 P1-3）：`sleepNow()`（主锁内 SMC 写 / 回读）在此执行，
+/// 电源回调线程只做有界等待 + 放行——睡眠确认不再被 SMC I/O 或主锁拖过内核 30 s 期限。
+/// 串行：相邻两次睡眠通知的工作按序执行（暗唤醒后立即再睡的形态）。
+private let sleepWorkQueue = DispatchQueue(label: "com.cellar.daemon.sleepwork", qos: .userInitiated)
 
 private let lifecycleLog = Logger(subsystem: "com.cellar.daemon", category: "lifecycle")
 
@@ -132,7 +137,7 @@ registerMaintenanceFullChargeWatcher()
 
 lifecycleLog.info("daemon 启动完成：version=\(DaemonXPC.daemonVersion, privacy: .public)")
 
-// 常驻：主 RunLoop 驱动定时器与电源通知；XPC/信号在各自队列。
+// 常驻：主 RunLoop 驱动定时器；电源通知在独立线程（registerPowerNotifications，0.23.28）；XPC/信号在各自队列。
 CFRunLoopRun()
 
 // MARK: - 跨进程互斥（防线 b，flock 实现）
@@ -256,35 +261,92 @@ private func powerCallback(
         // 本 daemon 永不 veto 空闲睡眠：立即放行。
         _ = IOAllowPowerChange(powerRootPort, token)
     case kIOMessageSystemWillSleep:
-        core.sleepNow()   // 同步执行（含回读），睡眠通知等待其完成。
-        // 无条件放行：失败仅 error 日志——不 ack 会卡死系统睡眠（评审 D-1/P0）。
+        // 0.23.28 第二批 P1-3：**放行不等待 SMC**。此前 `core.sleepNow()` 在回调线程同步
+        // 执行之后才向内核确认——sleepNow 持主锁做 SMC 写 / 回读（风扇释放、≤26 睡前停充），
+        // 一旦 SMC 在睡眠过渡期停滞、或主锁被在途 tick 持有，确认就被拖过内核 30 s 期限
+        // （本机 2026-12-24 实证 14/14 次睡眠 timed out(30000 ms)）。
+        // 现：工作转后台串行队列，回调只做有界等待——预算内完成 = 照旧「先完成后放行」
+        // （≤26 睡前停充语义保留）；超时 = 照常放行，工作后台继续（晚到无害：唤醒拍全量
+        // 重估）。放行前不取主锁、不做 SMC I/O（源钉 睡眠钩子-3）；确认调用恰一次
+        // （评审 D-1：不确认会卡死系统睡眠 30 s）。
+        core.notePowerNotice(.willSleep)
+        let enteredAt = Date()
+        let done = DispatchSemaphore(value: 0)
+        sleepWorkQueue.async {
+            let startedAt = Date()
+            core.sleepNow()
+            let workMs = elapsedMs(since: startedAt)
+            DaemonCore.persistLog("睡眠工作完成：耗时 \(workMs) ms")
+            done.signal()
+        }
+        let awaited = done.wait(timeout: .now() + PowerEventPolicy.sleepWorkBudget)
+        let ackMs = elapsedMs(since: enteredAt)
         let kr = IOAllowPowerChange(powerRootPort, token)
+        let outcome = awaited == .success
+            ? "工作先完成"
+            : "等待超时（预算 \(Int(PowerEventPolicy.sleepWorkBudget * 1000)) ms——工作转后台继续）"
+        DaemonCore.persistLog("睡眠通知：\(outcome)，已放行（入口→放行 \(ackMs) ms，kr=\(kr)）")
         if kr != kIOReturnSuccess {
             lifecycleLog.error("IOAllowPowerChange 失败 kr=\(kr, privacy: .public)——睡眠放行失败")
         }
     case kIOMessageSystemHasPoweredOn:
-        // DarkWake 频繁触发可接受，全量 enforce 成本低。
-        core.wakeUp()
+        // DarkWake 频繁触发可接受，全量 enforce 成本低。唤醒拍同样不在电源线程同步执行：
+        // 整拍含子进程 / 回读阶梯，卡住电源线程 RunLoop 会让紧随其后的再睡通知投递延迟
+        // （暗唤醒后立即再睡是常态形态）。派发到同一串行队列——与睡眠工作按序：迟到的
+        // 睡眠工作先完成，唤醒拍后全量重估，终态由唤醒拍决定。
+        core.notePowerNotice(.didWake)
+        let queuedAt = Date()
+        sleepWorkQueue.async {
+            core.wakeUp()
+            DaemonCore.persistLog("唤醒通知：全量 tick 完成（排队 + 执行耗时 \(elapsedMs(since: queuedAt)) ms）")
+        }
     default:
         break
     }
 }
 
-private func registerPowerNotifications(core: DaemonCore) {
-    var notificationPort: IONotificationPortRef?
-    var notifier: io_object_t = 0
-    powerRootPort = IORegisterForSystemPower(nil, &notificationPort, powerCallback, &notifier)
+/// 毫秒耗时（仅日志展示——墙钟）。
+private func elapsedMs(since start: Date) -> Int {
+    Int(Date().timeIntervalSince(start) * 1000)
+}
 
-    guard powerRootPort != 0, let notificationPort else {
-        lifecycleLog.error("电源通知注册失败——睡眠期间限充策略不会执行（daemon 将继续运行）")
-        return
+private func registerPowerNotifications(core: DaemonCore) {
+    // 0.23.28 第二批 P1-3：电源通知独占线程。此前 source 挂在主 RunLoop——tick 与电源
+    // 回调同线程串行，主线程卡在长 tick（27 路径 defaults / notifyutil 子进程单次最坏约
+    // 20 s、风扇回读阶梯）时 WillSleep 消息来不及投递。独立线程 RunLoop 只服务电源通知：
+    // 回调线程 = 本线程，确认路径不经过主循环、不取主锁、不做 SMC I/O。
+    // 注册与自检在本线程内完成（source 只能加在本线程的 RunLoop 上）。
+    let thread = Thread {
+        var notificationPort: IONotificationPortRef?
+        var notifier: io_object_t = 0
+        powerRootPort = IORegisterForSystemPower(nil, &notificationPort, powerCallback, &notifier)
+
+        guard powerRootPort != 0, let notificationPort else {
+            lifecycleLog.error("电源通知注册失败——睡眠期间限充策略不会执行（daemon 将继续运行）")
+            DaemonCore.persistLog("电源通知：注册失败（IORegisterForSystemPower 返回 0）——睡眠 / 唤醒钩子不可用，限充由 topoff 域 / 定时器兜底")
+            return
+        }
+        guard let source = IONotificationPortGetRunLoopSource(notificationPort) else {
+            lifecycleLog.error("获取电源通知 RunLoop source 失败")
+            DaemonCore.persistLog("电源通知：RunLoop source 获取失败——睡眠 / 唤醒钩子不可用")
+            return
+        }
+        let runLoopSource = source.takeUnretainedValue()
+        let runLoop = CFRunLoopGetCurrent()
+        CFRunLoopAddSource(runLoop, runLoopSource, .commonModes)
+        // 注册自检——此前没有任何持久痕迹，真机超时事后无法区分「没注册上」与「回调里阻塞」。
+        let attached = CFRunLoopContainsSource(runLoop, runLoopSource, .defaultMode)
+        DaemonCore.persistLog("电源通知：已注册（独立线程 com.cellar.daemon.power，source 已加入该线程 RunLoop=\(attached)）——此后每次睡眠 / 唤醒各记一行")
+        if !attached {
+            lifecycleLog.error("电源通知 source 未挂上线程 RunLoop——睡眠 / 唤醒钩子不会触发")
+        }
+        CFRunLoopRun()
     }
-    let source = IONotificationPortGetRunLoopSource(notificationPort)
-    guard let source else {
-        lifecycleLog.error("获取电源通知 RunLoop source 失败")
-        return
-    }
-    CFRunLoopAddSource(CFRunLoopGetMain(), source.takeUnretainedValue(), .commonModes)
+    // 线程名本 SDK 无 Thread(name:block:) 便利构造——以 name 属性赋值补足（注册自检行
+    // 与注册失败臂均引用该名，诊断面可定位本线程）。
+    thread.name = "com.cellar.daemon.power"
+    thread.qualityOfService = .userInitiated
+    thread.start()
 }
 
 // MARK: - IOPS 插拔即时执法（WP3 折叠项；App/PowerSourceMonitor.swift 同 API 模式）
@@ -298,7 +360,7 @@ nonisolated(unsafe) private var lastPowerSourceExternal: Bool?
 /// IOPS 电源事件回调（App 侧同款模式，root 可用）：≥1s 节流 → 解析
 /// IOPSGetPowerSourceDescription（"Power Source State" == "AC Power" 判外部电源）
 /// → 与上值比较无变化 no-op → `core.sampleAndEnforce()` 全量 tick。
-/// ⚠️ 回调在主 runloop（与电源通知/心跳同串行），core 内部有锁——无重入风险，
+/// ⚠️ 回调在主 runloop（与心跳同串行；电源通知 0.23.28 起在独立线程），core 内部有锁——无重入风险，
 /// 但本回调不做重活（只转发，语义决策全在锁内 tick）。
 private func iopsPowerCallback(context: UnsafeMutableRawPointer?) {
     guard let core = daemonCore else { return }
@@ -369,8 +431,8 @@ private func maintenanceFullChargeCallback(
     core.sampleAndEnforce()
 }
 
-/// 注册 charge-to-full 通知（Darwin 中心；回调在主 RunLoop 派发——与电源通知/
-/// 心跳同串行，core 内部有锁无重入风险）。注册失败 → error 日志（行为指纹
+/// 注册 charge-to-full 通知（Darwin 中心；回调在主 RunLoop 派发——与心跳
+/// 同串行，core 内部有锁无重入风险）。注册失败 → error 日志（行为指纹
 /// 10 拍窗 ≈ 5 min 保底仍在，**不退出**——通知丢失只影响响应时延，§2.1）。
 private func registerMaintenanceFullChargeWatcher() {
     let center = CFNotificationCenterGetDarwinNotifyCenter()

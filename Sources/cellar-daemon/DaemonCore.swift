@@ -216,6 +216,8 @@ final class DaemonCore: @unchecked Sendable {
     /// 更新点钉在 performTickLocked 入口首行（R2-P1：尾部在 27 观测路径不可达）。
     private var lastTickAt: Date?
     private let tickClockLock = NSLock()
+    /// 0.23.28 第二批 P1-3：电源通知计数 + 跨睡眠观测时钟（对象自带小锁；定义见 DaemonCore+PowerHooks.swift）。
+    let powerObservation = PowerObservation()
 
     // MARK: - 生命周期
 
@@ -375,8 +377,9 @@ final class DaemonCore: @unchecked Sendable {
                 message: "崩溃恢复：action.json 损坏或动作类型未知，已删除并无动作启动"
             ))
         }
-        // Phase 5 v1.1：风扇启动恢复（F0Md≠0 → 写 0 + warn——崩溃残留窗口收口，
-        // 方案 §6.5；逻辑在 DaemonCore+Fan.swift 的 releaseFanLocked 内）。
+        // Phase 5 v1.1：风扇启动恢复（残留 ⟺ daemon 写入的解锁值 0x01 → 写 0 + warn；
+        // 0x03 停转态等系统值不处理——0.23.28 第二批按 FanModeValue 判读。崩溃残留
+        // 窗口收口，方案 §6.5；逻辑在 DaemonCore+Fan.swift 的 releaseFanLocked 内）。
         releaseFanLocked(events: &events)
         // Phase 5 v1.8：MagSafe LED 能力探测（**不设启动残留检查**——寄存器常态
         // 是色值，启动写 0 会踩掉系统语义与第三方写入，方案 §0-D3；probe 只建
@@ -404,9 +407,10 @@ final class DaemonCore: @unchecked Sendable {
         performTick()
     }
 
-    /// 睡眠（kIOMessageSystemWillSleep，同步执行）：PowerEventPolicy.sleepAction
+    /// 睡眠（kIOMessageSystemWillSleep）：PowerEventPolicy.sleepAction
     /// （外接且当前允许充电 → 停充）→ controller.perform（写后回读校验，评审 B-2）。
-    /// 失败仅 error 日志（不得静默）；调用方（电源回调）随后**无条件** IOAllowPowerChange。
+    /// 经电源线程的后台串行队列调用（0.23.28 第二批 P1-3）；调用方有界等待后放行，
+    /// 失败仅 error 日志（不得静默）。
     func sleepNow() {
         var events: [LogEvent] = []
         lock.lock()
@@ -808,6 +812,8 @@ final class DaemonCore: @unchecked Sendable {
 
     private func performTick() {
         var events: [LogEvent] = []
+        // 0.23.28 第二批 P1-3：跨睡眠观测（纯诊断，置于 tick 前）。
+        observeSleepGap()
         lock.lock()
         performTickLocked(events: &events)
         lock.unlock()

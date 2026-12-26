@@ -451,7 +451,8 @@ extension DaemonCore {
     /// 一致）→ FnMd=0（回读一致）——两步都必须执行，仅停写不停 Md = 未交还；Md
     /// 统一写 0（系统自动规范值），E0 原值仅 spike 还原语境使用（R3 N-2 定版）。
     /// 非 boost 语境：启动/睡眠残留检查（方案 §6.5）——F0Md 恒查；F1Md 仅双槽
-    /// 在位时查（单风扇机型零额外 SMC 流量）；≠0 → 写 0 + warn。
+    /// 在位时查（单风扇机型零额外 SMC 流量）；按 FanModeValue.verdict 判读，仅 daemon
+    /// 写入的解锁值 0x01 → 写 0 + warn（0.23.28 第二批：0x03 停转态等系统值不写）。
     func releaseFanLocked(events: inout [LogEvent]) {
         if fanState.slots.contains(where: { $0.boostActive }) {
             guard smcClient != nil else {
@@ -477,20 +478,35 @@ extension DaemonCore {
         for i in fanState.slots.indices {
             do {
                 let md = try client.read(FanKey.md(i))
-                guard md != [0x00] else {
-                    let tg = (try? client.read(FanKey.tg(i))).map(hex) ?? "读失败"
+                let tg = (try? client.read(FanKey.tg(i))).map(hex) ?? "读失败"
+                // 0.23.28 第二批：残留判读收窄为「daemon 写入的解锁值 0x01」。此前 `md != 0`
+                // 一律当残留写 0——GA 固件的风扇停转态是 Md=3（SMC-NOTES §11.3：低温静息
+                // 签名 Md=3/Tg=0/Ac=0），停转态下每次睡眠 / 启动 / 退出都会误写 0（睡眠确认
+                // 路径上多一次 SMC 写 + 假的「崩溃残留」告警 + 短暂扰动系统风扇模式）。
+                switch FanModeValue.verdict(md: md.first ?? 0xFF) {
+                case .systemAuto:
                     events.append(LogEvent(
                         category: .control, level: .info,
                         message: "风扇启动检查：F\(i)Md=0（系统自动）F\(i)Tg=\(tg)——无需恢复"
                     ))
-                    continue
+                case .systemRest:
+                    events.append(LogEvent(
+                        category: .control, level: .info,
+                        message: "风扇启动检查：F\(i)Md=3（系统停转态——低温静息，非残留）F\(i)Tg=\(tg)——无需恢复"
+                    ))
+                case .unknown:
+                    events.append(LogEvent(
+                        category: .control, level: .info,
+                        message: "风扇启动检查：F\(i)Md=\(hex(md))（未知模式值——非本 daemon 写入，不处理）F\(i)Tg=\(tg)"
+                    ))
+                case .forcedByPolicy:
+                    try client.write(FanKey.md(i), bytes: [0x00])
+                    try verifyFanKey(FanKey.md(i), written: [0x00], client: client)
+                    events.append(LogEvent(
+                        category: .control, level: .warn,
+                        message: "风扇启动恢复：F\(i)Md=\(hex(md))≠0（疑似崩溃残留）——已写回 0（系统自动规范值）"
+                    ))
                 }
-                try client.write(FanKey.md(i), bytes: [0x00])
-                try verifyFanKey(FanKey.md(i), written: [0x00], client: client)
-                events.append(LogEvent(
-                    category: .control, level: .warn,
-                    message: "风扇启动恢复：F\(i)Md=\(hex(md))≠0（疑似崩溃残留）——已写回 0（系统自动规范值）"
-                ))
             } catch {
                 events.append(LogEvent(
                     category: .control, level: .error,

@@ -10,7 +10,8 @@ import Foundation
 /// 自身的字符串形态由 CellarCoreCheck 命名钉场景全量钉死（"F0Tg"/"F1Tg" 等
 /// 十键逐字断言），防帮助函数拼错时静默生成非法键。
 public enum FanKey {
-    /// 模式寄存器（"F0Md"/"F1Md"；0=系统自动 1=手动直写——Md=0 下 Tg 写固件级拒绝）。
+    /// 模式寄存器（"F0Md"/"F1Md"；0=系统自动 1=手动直写——Md=0 下 Tg 写固件级拒绝；
+    /// 3=部分固件的风扇停转态。取值判读以 FanModeValue 为准）。
     public static func md(_ index: Int) -> String { "F\(index)Md" }
     /// 目标转速（"F0Tg"/"F1Tg"；flt LE，Md=1 手动态驻留可写）。
     public static func tg(_ index: Int) -> String { "F\(index)Tg" }

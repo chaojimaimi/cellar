@@ -42,7 +42,7 @@ struct FanSlot {
 
 /// 风扇运行时状态（DaemonCore.swift 的单一存储属性 `var fanState`；本文件定义——
 /// 扩展不能加存储属性。崩溃重启即清零——重启后由 startup 的 releaseFanLocked
-/// 残留检查（F0Md≠0 → 写 0）收口，方案 §6.5）。
+/// 残留检查（仅 daemon 写入的 0x01 → 写 0；0.23.28 起按 FanModeValue 判读）收口，方案 §6.5）。
 ///
 /// v1.12 M1 槽位化（方案 §2-D2）：per-fan 字段收进 FanSlot（slots 1 或 2 个）；
 /// 温度采样三件/cpuSkin 探测三件/clientGeneration 为双扇共享（D1 同开关同策略

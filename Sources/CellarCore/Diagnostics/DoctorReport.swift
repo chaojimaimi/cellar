@@ -530,8 +530,8 @@ public enum DoctorReportGenerator {
     // MARK: - 检查 12：风扇控制（Phase 5 v1.1 增补；条件渲染同 9-11）
 
     /// 风扇键只读探测 + F0Md/F0Tg 现态 + daemon 配置现态（键缺属性 = 本机不支持，
-    /// INFO 不抬退出码；F0Md≠0 = 可能残留禁用，WARN 显式可见化——配合 §6.5
-    /// 启动恢复窗口与硬件验收重启项）。
+    /// INFO 不抬退出码；F0Md=1 = 可能残留禁用，WARN 显式可见化——配合 §6.5
+    /// 启动恢复窗口与硬件验收重启项；3 = 停转态 PASS；其它值 WARN 仅显式化）。
     private static func fanControl(_ inputs: DoctorInputs) -> DoctorCheck? {
         guard let probe = inputs.fanProbe else { return nil }
         let present = probe.keysPresent
@@ -544,15 +544,24 @@ public enum DoctorReportGenerator {
         var status: CheckStatus = .pass
         var parts = ["键在位（" + present.joined(separator: "、") + "）"]
         if let md = probe.mdValue {
-            if md != 0 {
+            // 0.23.28 第二批：Md=3 是 GA 固件的风扇停转态（系统态）——不按非系统自动值判读。
+            if FanModeValue.verdict(md: md) == .systemRest {
+                parts.append("F0Md=3（系统停转态——低温静息）")
+            } else if md != 0 {
                 // P3-6：配置开启（enabled）时的 F0Md=1 是合法介入态（boost 两步写
                 // 的解锁步行进中）——INFO 措辞，避免硬件验收并发项（§11 项 2/6）
                 // 误报；关闭/无配置态 → WARN 残留嫌疑（异常现态可见化，配合 §6.5）。
                 let intervening = probe.config?.enabled == true
                 status = intervening ? .info : .warn
-                parts.append(intervening
-                    ? "F0Md=\(md)（策略介入中——风扇加速运行）"
-                    : "F0Md=\(md)（非系统自动值——疑似残留，daemon 未运行时可重启清理）")
+                if intervening {
+                    parts.append("F0Md=\(md)（策略介入中——风扇加速运行）")
+                } else if FanModeValue.residueNeedsRestore(md: md) {
+                    parts.append("F0Md=\(md)（非系统自动值——疑似残留，daemon 未运行时可重启清理）")
+                } else {
+                    // 0.23.28 第二批：其它值非本 daemon 写入——残留检查不处理、重启不会清理，
+                    // 指引不作清理承诺（修复前 md≠0 一律写 0，该承诺曾成立）。
+                    parts.append("F0Md=\(md)（非系统自动值——非守护进程写入，重启不会清理；风扇行为异常时请反馈本输出）")
+                }
             } else {
                 parts.append("F0Md=0（系统自动）")
             }
@@ -591,13 +600,19 @@ public enum DoctorReportGenerator {
             if keys1.contains("F1Tg") && keys1.contains("F1Md") {
                 parts.append("F1 键在位（" + keys1.joined(separator: "、") + "）——双扇接管可用")
                 if let md1 = probe.md1Value {
-                    if md1 != 0 {
+                    if FanModeValue.verdict(md: md1) == .systemRest {
+                        parts.append("F1Md=3（系统停转态——低温静息）")
+                    } else if md1 != 0 {
                         let intervening1 = probe.config?.enabled == true
                         if intervening1 { status = status == .warn ? .warn : .info }
                         else { status = .warn }
-                        parts.append(intervening1
-                            ? "F1Md=\(md1)（策略介入中——第二扇加速运行）"
-                            : "F1Md=\(md1)（非系统自动值——疑似残留，daemon 未运行时可重启清理）")
+                        if intervening1 {
+                            parts.append("F1Md=\(md1)（策略介入中——第二扇加速运行）")
+                        } else if FanModeValue.residueNeedsRestore(md: md1) {
+                            parts.append("F1Md=\(md1)（非系统自动值——疑似残留，daemon 未运行时可重启清理）")
+                        } else {
+                            parts.append("F1Md=\(md1)（非系统自动值——非守护进程写入，重启不会清理；风扇行为异常时请反馈本输出）")
+                        }
                     } else {
                         parts.append("F1Md=0（系统自动）")
                     }
