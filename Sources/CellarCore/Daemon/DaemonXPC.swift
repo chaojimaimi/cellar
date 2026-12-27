@@ -424,7 +424,8 @@ public enum DaemonXPC {
     // 0.23.27-alpha（2026-12-26）：深审第一批静默失效修复批——P1-1 policy.json 风扇三字段（温度源/cpuSkin 阈值/滞回）持久化回流漏传实参（daemon 重启/SIGHUP 静默退回电池温控并回写落盘）+ P2-5 policy.json 载入四态分流（文件在却载不进 error 级 + daemon.log 落盘，不再与「首次运行缺失」共用 info）+ P2-6 非有限转速（NaN/±Inf）在解码器收口（消费点运行时 trap 根治）+ P2-7 CPU 表面温度探测三态化（传输类故障不下结论、有界重试 ≤3；false 结论随 SMC 客户端换代复核一次）+ P2-8 能力不可用的扇不再每 10s 重探 facts（零 SMC 流量、零重复报错）+ P2-9 策略持久化失败落 daemon.log 并明示「重启回落旧值」后果 + P2-11 CellarCoreCheck 场景总数地板（防域 runner 静默丢失仍 exit 0）；**daemon 逻辑变更——升级需重装守护进程**；wire 零 schema 变化。
     // 0.23.28-alpha（2026-12-26）：深审第二批——P1-3 睡眠通知确认超时修复（电源通知独占线程，不再与 tick 共用主 RunLoop；sleepNow 转串行队列，回调有界等待 1 s 后必放行恰一次——放行前不取主锁、不做 SMC I/O；唤醒拍同队列派发；daemon.log 新增注册自检 / 睡眠通知 / 睡眠工作完成 / 唤醒通知 / 跨睡眠观测诊断行）+ 新发现 Md=3 缺陷（GA 固件风扇停转态 FnMd=3 被当崩溃残留：残留判读收窄为仅 daemon 写入的 0x01，0x03 停转态与未知值不写；doctor 停转态 PASS「系统停转态——低温静息」，未知值不再承诺「重启可清理」）；**daemon 逻辑变更——升级需重装守护进程**；wire 零 schema 变化。
     // 0.23.29-alpha（2026-12-27）：电源通知钩子初始化顺序修复——main.swift 是顶层代码文件，声明在 CFRunLoopRun() 之后的 7 个全局永不初始化（消息类型常量为 0，电源回调忽略一切消息；维护充满通知名为空），现全部上移到第一条顶层语句之前；新增启动自检 runStartupWiringSelfCheck；**daemon 行为变更——升级需重装守护进程；wire 零 schema 变化**。
-    public static let daemonVersion = "0.23.29-alpha"
+    // 0.23.30-alpha（2026-12-28）：深审第三批——P1-2 macOS 27 充电热保护接线批（限充域通道「热钳」：电池到达暂停阈值 ∧ 外接 ∧ 电量低于目标时把域上限钳到当前电量、冷却到恢复点以下恢复目标；此前 27 上 ThermalGuard 三处调用点因无控制后端全不可达、限充域通道无温度输入——充电热暂停在 27 上从未生效；覆盖常规限充 / 充满一次窗 / 校准充电相 / 放电与校准终态回充 / 通道降级期；系统维护充满 / 校准让位期与 chargingDisabled 窗不介入；App 对账补偿臂在热暂停期间静默（否则 30 s 内顶掉钳值）；27 睡眠「无控制后端」日志 error → info；isTempPauseAction 为既有字段派生，无新键无新字面量）；**daemon + App 逻辑变更——升级需重装守护进程**；wire 零 schema 变化。
+    public static let daemonVersion = "0.23.30-alpha"
     /// discharge 能力字面量（App/daemon 同源引用，§2.1）：daemon 启动探测通过
     /// （backend == "tahoe" ∧ CHIE getKeyInfo 在位，评审 P1-1 fail-closed）时置于
     /// `DaemonStatus.capabilities`。App 两态文案：nil = 需升级守护进程（面板卸载

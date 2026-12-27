@@ -18,7 +18,7 @@ struct Cellar: ParsableCommand {
         // 深审第一批静默失效修复批（daemon 行为变更——wire 零 schema 变化）；0.23.28：
         // 深审第二批睡眠钩子放行安全 + 风扇 Md=3 判读批（daemon 行为变更——wire 零 schema 变化）；
         // 0.23.29：电源通知钩子初始化顺序修复批（daemon 行为变更——wire 零 schema 变化）。
-        version: "0.23.29-alpha",
+        version: "0.23.30-alpha",
         subcommands: [
             StatusCommand.self,
             DoctorCommand.self,
