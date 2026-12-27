@@ -44,6 +44,29 @@ private let sleepWorkQueue = DispatchQueue(label: "com.cellar.daemon.sleepwork",
 
 private let lifecycleLog = Logger(subsystem: "com.cellar.daemon", category: "lifecycle")
 
+// ⚠️ 本文件是顶层代码文件：文件作用域的全局（含不带修饰符的顶层 let / var）按源码顺序、
+// 作为顶层代码的一部分初始化。带访问修饰符的 let / var 声明必须全部放在第一条顶层语句之前；
+// 任何声明都不得排在 CFRunLoopRun() 之后——排在其后的全局永远不会被初始化
+//（0.23.29 根因：消息类型常量为 0，电源回调忽略一切消息）。门禁：CellarCoreCheck 睡眠钩子-11 / -12。
+
+// IOMessage.h 的 kIOMessage* 常量为函数式宏（iokit_common_msg），Swift 无法导入；
+// 数值 = sys_iokit(0xE0000000) | sub_iokit_common(0) | 消息号（IOReturn.h/mach error.h 宏展开）。
+private let kIOMessageCanSystemSleep: UInt32 = 0xE000_0270
+private let kIOMessageSystemWillSleep: UInt32 = 0xE000_0280
+private let kIOMessageSystemHasPoweredOn: UInt32 = 0xE000_0300
+
+/// IOPS 通知源（create-rule 所有权；进程存活期持有，从不释放）。
+nonisolated(unsafe) private var iopsSource: CFRunLoopSource?
+/// ≥1s 节流基准 + 上次外部电源态（翻转检测；nil = 尚未读到——首个事件必 tick）。
+nonisolated(unsafe) private var lastPowerSourceEventAt = Date.distantPast
+nonisolated(unsafe) private var lastPowerSourceExternal: Bool?
+
+/// Darwin 通知名（§0 实证：powerd Charge To Full System Level Request → post）。
+/// ⚠️ nonisolated(unsafe)：非隔离上下文（C 函数指针回调邻接的装配函数）引用——
+/// CFString 常量不可变，照文件头全局桥 nonisolated(unsafe) 纪律。
+nonisolated(unsafe) private let maintenanceFullChargeNotifyName =
+    "com.apple.system.powersources.chargingtofulloverride" as CFString
+
 // MARK: - 入口
 
 // 0. 跨进程互斥（防线 b，第一条可执行逻辑）：双路线（App 托管 / CLI 手工）可注册同一
@@ -124,7 +147,7 @@ scheduleHeartbeatWatchdog(core: core, startedAt: HeartbeatWatchdog.awakeNow())
 // 5.5 Phase 5 v1.1：风扇 tick（10 秒；与心跳错峰，锁内短临界区——方案 §3 锁纪律）。
 scheduleFanTick(core: core)
 
-// 6. 电源通知（主 RunLoop source）。
+// 6. 电源通知（独立线程，0.23.28）。
 registerPowerNotifications(core: core)
 
 // 6.5 IOPS 插拔即时执法（WP3 折叠项：插电恢复充电从 ≤30s 缩到 1-2s）。
@@ -134,6 +157,9 @@ registerPowerSourceWatcher()
 //    通知仅 0→1 上升沿 post 一次且 DarkWake 内可能不触发——行为指纹（10 拍 ≈ 5 min）
 //    是主路径，通知仅作立即评估触发器；注册失败同样只影响响应时延）。
 registerMaintenanceFullChargeWatcher()
+
+// 6.7 启动自检（0.23.29 §2.2）：常量 / 通知名就绪性核对——先于常驻，结果落 daemon.log。
+runStartupWiringSelfCheck()
 
 lifecycleLog.info("daemon 启动完成：version=\(DaemonXPC.daemonVersion, privacy: .public)")
 
@@ -241,12 +267,6 @@ private func scheduleHeartbeatWatchdog(core: DaemonCore, startedAt: Date) {
 
 // MARK: - 电源通知（逐消息 ack 纪律，规格 §3 表；评审 D-1：kIOPMNoneLastCall 不存在）
 
-// IOMessage.h 的 kIOMessage* 常量为函数式宏（iokit_common_msg），Swift 无法导入；
-// 数值 = sys_iokit(0xE0000000) | sub_iokit_common(0) | 消息号（IOReturn.h/mach error.h 宏展开）。
-private let kIOMessageCanSystemSleep: UInt32 = 0xE000_0270
-private let kIOMessageSystemWillSleep: UInt32 = 0xE000_0280
-private let kIOMessageSystemHasPoweredOn: UInt32 = 0xE000_0300
-
 private func powerCallback(
     context: UnsafeMutableRawPointer?,
     service: io_service_t,
@@ -351,12 +371,6 @@ private func registerPowerNotifications(core: DaemonCore) {
 
 // MARK: - IOPS 插拔即时执法（WP3 折叠项；App/PowerSourceMonitor.swift 同 API 模式）
 
-/// IOPS 通知源（create-rule 所有权；进程存活期持有，从不释放）。
-nonisolated(unsafe) private var iopsSource: CFRunLoopSource?
-/// ≥1s 节流基准 + 上次外部电源态（翻转检测；nil = 尚未读到——首个事件必 tick）。
-nonisolated(unsafe) private var lastPowerSourceEventAt = Date.distantPast
-nonisolated(unsafe) private var lastPowerSourceExternal: Bool?
-
 /// IOPS 电源事件回调（App 侧同款模式，root 可用）：≥1s 节流 → 解析
 /// IOPSGetPowerSourceDescription（"Power Source State" == "AC Power" 判外部电源）
 /// → 与上值比较无变化 no-op → `core.sampleAndEnforce()` 全量 tick。
@@ -406,14 +420,29 @@ private func registerPowerSourceWatcher() {
     CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
 }
 
+// MARK: - 启动自检（0.23.29）
+
+/// 0.23.29 §2.2：启动即核对「消息类型常量 / 维护充满通知名」已就绪——结构扫描
+/// （睡眠钩子-11/-12）是文本门禁，这里是运行时实证：常量为 0 / 通知名为空时电源
+/// 回调静默忽略一切消息，唯一可见症状是内核 30 s 确认超时。失败只记 fault +
+/// daemon.log，不退出（照 IOPS 注册失败先例——限充主功能不因通知接线停摆）。
+private func runStartupWiringSelfCheck() {
+    let problem = PowerWiringSelfCheck.problem(
+        canSystemSleep: kIOMessageCanSystemSleep,
+        systemWillSleep: kIOMessageSystemWillSleep,
+        hasPoweredOn: kIOMessageSystemHasPoweredOn,
+        // CFString 在 Swift 里是非可选类型：空指针只能按位判。
+        notifyNameLoaded: unsafeBitCast(maintenanceFullChargeNotifyName, to: UnsafeRawPointer?.self) != nil)
+    if let problem {
+        lifecycleLog.fault("启动自检失败：\(problem, privacy: .public)——电源通知将不生效")
+        DaemonCore.persistLog("启动自检失败：\(problem)")
+        return
+    }
+    DaemonCore.persistLog("启动自检通过：电源通知常量与维护充满通知名已就绪")
+}
+
 // MARK: - 0.23.25 §2.1 charge-to-full 维护充满通知（全库首个 CFNotificationCenter
 // 先例——本批新引；Darwin 中心基于 <notify.h>，随进程终止自清，无显式注销先例 §2.6）
-
-/// Darwin 通知名（§0 实证：powerd Charge To Full System Level Request → post）。
-/// ⚠️ nonisolated(unsafe)：非隔离上下文（C 函数指针回调邻接的装配函数）引用——
-/// CFString 常量不可变，照文件头全局桥 nonisolated(unsafe) 纪律。
-nonisolated(unsafe) private let maintenanceFullChargeNotifyName =
-    "com.apple.system.powersources.chargingtofulloverride" as CFString
 
 /// Darwin 通知回调（**C 函数指针形态**——无 Swift 闭包捕获，context/observer 传
 /// nil：只读全局 daemonCore，照 iopsPowerCallback context 纪律）。Darwin 通知无

@@ -304,8 +304,9 @@ struct Main {
     /// 场景总数地板（0.23.27 第一批 P2-11）：仅按失败数判绿时，某域 runner 调用被
     /// 误删 / 拆分漏注册 → 场景数静默下降仍 exit 0。地板 = 最近一次发版基线的场景
     /// 总数（零缓冲——合法增删场景必须同 commit 显式更新本值；0.23.20 评审 P1
-    /// 「拆分静默丢失防线」先例的机制化）。本批实测回填（见 main() 结尾对账）。
-    static let scenarioCountFloor = 1111
+    /// 「拆分静默丢失防线」先例的机制化）。0.23.29 电源钩子初始化顺序批：1111 +
+    /// 睡眠钩子-11..14 → 1115（本批实测回填，见 main() 结尾对账）。
+    static let scenarioCountFloor = 1115
 
     /// 结尾判定：先地板后失败数——低于地板无论失败数几何一律 2。
     ///（默认参显式写 `Main.`——`Self` 在默认参里不可靠。）
@@ -544,7 +545,8 @@ struct Main {
         // 0.23.28-alpha 第二批睡眠钩子放行安全 + 风扇模式值 Md=3 判读场景域（P1-3 放行
         // 纪律常量 / 跨睡眠观测纯函数 / main.swift·DaemonCore·+Fan·Doctor 源钉 +
         // FanModeValue 判读矩阵——SleepHookDomain；doctor 行为面 医生风-6..9 在
-        // FanDoctorDomain 既有 runner 内追加）。
+        // FanDoctorDomain 既有 runner 内追加）。0.23.29 追加电源钩子初始化顺序：
+        // 声明位置扫描 -11/-12 + 启动自检接线 -13 + PowerWiringSelfCheck 直测 -14。
         try runSleepHookDomainScenarios()
         // 0.23.27 第一批 P2-11：结尾判定先地板后失败数——低于地板（runner 注册
         // 疑似静默丢失）按失败处理 exit 2；只作用于默认全量模式（--probe /
