@@ -436,6 +436,15 @@ extension DaemonCore {
 /// 26 传非 nil backend → 原样 CHTE enforce（行为不变）。
     func enforceLimitChargingLocked(backend: (any ChargingBackend)?, temperatureC: Double?, events: inout [LogEvent]) {
         guard let backend else {
+            // 0.23.30：热钳锁存即时推进（CHIE 已恢复并回读——外接按 true，照下方 26 臂先例）。
+            // 不写域：域写由汇聚点统一执行（防双写）；同拍路由按本锁存写钳值。
+            // 26 瞬态窗口（modernBackendTerminalLocked == false）零触及——26 红线。
+            if modernBackendTerminalLocked, policy.mode == "active",
+               let percent = lastStatus?.lastPercent, let temperatureC {
+                _ = topoffThermalAdvanceLocked(
+                    base: policy.upperLimit, percent: percent, temperatureC: temperatureC,
+                    externalConnected: true, events: &events)
+            }
             events.append(LogEvent(
                 category: .control, level: .info,
                 message: "终态/取消：27 收敛=回归汇聚目标（充电执法交 topoff 域承载通道——下拍观测 tick 域写幂等续接）"

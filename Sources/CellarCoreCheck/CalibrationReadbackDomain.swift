@@ -61,8 +61,12 @@ func runCalibrationReadbackDomainScenarios() {
     // CellarCore.Calibration（纯函数域可测；daemon 侧 % 消费）。
     check(calibrationCore.contains("public static let chargeFullReadbackStride"),
           "校回-6", "stride 常量落位 CellarCore.Calibration（源钉——纯函数域单一属主）")
-    check(calibrationCore.contains("limit != Topoff.shutdownLimit || featureState != 1"),
-          "校回-6", "失配判据引用 Topoff.shutdownLimit 同源（勿字面量 100——回读门与启动序列同值）")
+    // 0.23.30 改钉：失配判据经 expectedLimit 参数引用缺省值 Topoff.shutdownLimit
+    // 同源（旧钉字面 `limit != Topoff.shutdownLimit || featureState != 1` 随热钳
+    // expectedLimit 参数化消失——缺省值仍与启动序列同值，语义不变）。
+    check(calibrationCore.contains("expectedLimit: Int = Topoff.shutdownLimit")
+              && calibrationCore.contains("limit != expectedLimit || featureState != 1"),
+          "校回-6", "失配判据经 expectedLimit 引用 Topoff.shutdownLimit 同源（缺省值=启动序列同值——勿字面量 100）")
     // 校回-7：节流计数置零点钉死 startCalibrationLocked（每轮校准独立计拍）。
     check(calibrationExt.contains("calibrationChargeFullReadbackTicks = 0"),
           "校回-7", "节流计数置零在 startCalibrationLocked（源钉——每轮校准独立节流）")
@@ -71,8 +75,9 @@ func runCalibrationReadbackDomainScenarios() {
 
     // 校回-8：stay 拍 chargeFull 双分支——26 走 CHTE 保活（backend 臂）、27 走域
     // 读回（else 臂）——回读门在位且仅 27 可达（26 红线零触及）。
-    check(calibrationExt.contains("calibrationChargeFullReadbackKeepAliveLocked(now: now, events: &events)"),
-          "校回-8", "chargeFull stay 拍回读门在位（源钉——27 else 臂挂点）")
+    // 0.23.30 改钉：调用串带 snapshot 参数（stay 拍先经热钳推进——充电相同入热守卫）。
+    check(calibrationExt.contains("calibrationChargeFullReadbackKeepAliveLocked(\n                        snapshot: snapshot, now: now, events: &events)"),
+          "校回-8", "chargeFull stay 拍回读门在位（源钉——27 else 臂挂点，snapshot 穿透）")
     let chargeFullBlock = calibrationExt.range(of: "case .chargeFull:").map { calibrationExt[$0.lowerBound...] }
     check(chargeFullBlock?.contains("keepAliveChargingLocked") == true
           && chargeFullBlock?.contains("calibrationChargeFullReadbackKeepAliveLocked") == true,

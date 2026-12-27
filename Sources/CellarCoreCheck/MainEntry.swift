@@ -304,9 +304,12 @@ struct Main {
     /// 场景总数地板（0.23.27 第一批 P2-11）：仅按失败数判绿时，某域 runner 调用被
     /// 误删 / 拆分漏注册 → 场景数静默下降仍 exit 0。地板 = 最近一次发版基线的场景
     /// 总数（零缓冲——合法增删场景必须同 commit 显式更新本值；0.23.20 评审 P1
-    /// 「拆分静默丢失防线」先例的机制化）。0.23.29 电源钩子初始化顺序批：1111 +
-    /// 睡眠钩子-11..14 → 1115（本批实测回填，见 main() 结尾对账）。
-    static let scenarioCountFloor = 1115
+    /// 「拆分静默丢失防线」先例的机制化）。0.23.30 macOS 27 热钳批：1115 +
+    /// 热钳-1..36（37）+ 医生热-6..8（3）+ 静默-热-1..3（3）→ 1158；审核修订批
+    ///（isEffective 显示门 + doctor 版本门）：+ 热钳-37..45（9）+ 医生热-9..10（2）
+    /// → 1169；A2 撤回（− 热钳-46..50 共 5）→ A3 定稿（实效判据带降级基线：
+    /// + 热钳-46..47 直测 + 热钳-48 源钉共 3）→ 1172（实测回填）。
+    static let scenarioCountFloor = 1172
 
     /// 结尾判定：先地板后失败数——低于地板无论失败数几何一律 2。
     ///（默认参显式写 `Main.`——`Self` 在默认参里不可靠。）
@@ -548,6 +551,14 @@ struct Main {
         // FanDoctorDomain 既有 runner 内追加）。0.23.29 追加电源钩子初始化顺序：
         // 声明位置扫描 -11/-12 + 启动自检接线 -13 + PowerWiringSelfCheck 直测 -14。
         try runSleepHookDomainScenarios()
+        // 0.23.30-alpha macOS 27 充电热保护（限充域通道热钳）场景域（方案 §4：
+        // tick 决策表 -1..12b / adjust -13..15 / 序列咬合 -16..17 纯函数直测 +
+        // 源钉 -18..36 路由·校准·放电·doctor·App 对账接线钉面——TopoffThermal-
+        // GuardDomain / TopoffThermalGuardPinsDomain 同域双文件，各 ≤400 行；
+        // doctor 附注面 医生热-6..8 在 ThermalDoctorDomain 既有 runner 内追加，
+        // App 静默门 静默-热-1..3 在 NativeLimitSetDomain 既有 runner 内追加）。
+        runTopoffThermalGuardDomainScenarios()
+        try runTopoffThermalGuardPinsScenarios()
         // 0.23.27 第一批 P2-11：结尾判定先地板后失败数——低于地板（runner 注册
         // 疑似静默丢失）按失败处理 exit 2；只作用于默认全量模式（--probe /
         // --battery 等诊断模式不经过此段）。

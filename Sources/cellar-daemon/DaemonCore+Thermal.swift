@@ -44,6 +44,61 @@ extension DaemonCore {
     }
 }
 
+// MARK: - 0.23.30 macOS 27 充电热保护（限充域通道热钳）
+extension DaemonCore {
+    /// 热钳推进 + 有效域上限。调用点全部在 27 门内、mode active 前提下；
+    /// 同一拍多次调用输入相同则幂等（边沿只在第一次出现）。边沿留痕。
+    @discardableResult
+    func topoffThermalAdvanceLocked(
+        base: Int, percent: Int, temperatureC: Double, externalConnected: Bool,
+        events: inout [LogEvent]
+    ) -> (limit: Int, edge: TopoffThermalGuard.Edge?, reassert: Bool) {
+        let decision = TopoffThermalGuard.tick(
+            state: thermalClamp, target: base, percent: percent,
+            temperatureC: temperatureC, externalConnected: externalConnected,
+            policy: policy.thermal ?? .default)
+        thermalClamp = decision.state
+        // 边沿：persistLog（验收 grep 面）+ LogEvent（0.20.1 可观测纪律——LogEvent
+        // 内存环随进程消失，持久轨迹直写 daemon.log；同款先例 = 维护充满/校准共存
+        // 边沿留痕）。文案前缀「热钳进入（27）：」「热钳退出（27）：」为验收 grep 面，
+        // 一字不改。
+        if let edge = decision.edge {
+            let policyNow = policy.thermal ?? .default
+            let pauseC = Double(policyNow.pauseCentiC) / 100
+            let resumeC = pauseC - Double(policyNow.hysteresisCentiC) / 100
+            let message: String
+            switch edge {
+            case .enter(let clamp):
+                message = "热钳进入（27）：电池 "
+                    + String(format: "%.1f", temperatureC) + "°C ≥ "
+                    + String(format: "%.1f", pauseC) + "°C——域上限 \(base)% → 钳到当前电量 \(clamp)%（限充域通道；agent 分钟级跟随），冷却至 < "
+                    + String(format: "%.1f", resumeC) + "°C 后恢复"
+            case .exit:
+                message = "热钳退出（27）：电池 "
+                    + String(format: "%.1f", temperatureC) + "°C < "
+                    + String(format: "%.1f", resumeC) + "°C——域上限恢复目标 \(base)%"
+            }
+            Self.persistLog(message)
+            events.append(LogEvent(category: .control, level: .info, message: message))
+        }
+        return (decision.limit, decision.edge, decision.reassert)
+    }
+
+    /// 热钳感知的域写（校准恢复 / 中止 / 取消臂与 chargeFull 边沿共用）：写 limit；
+    /// 钳在位时同步 channelTick 幂等分支的同款簿记（violationTicks 清零、activeTarget = limit），
+    /// 使同拍 / 下拍的汇聚路由不对同一目标二次写。
+    @discardableResult
+    func topoffWriteThermalAwareLocked(
+        limit: Int, now: Date, events: inout [LogEvent]
+    ) -> Bool {
+        if thermalClamp.active {
+            topoffState.violationTicks = 0
+            topoffState.activeTarget = limit
+        }
+        return topoffExecuteWriteLocked(limit: limit, now: now, events: &events)
+    }
+}
+
 /// setThermal 拒绝（message = 用户可读文案；XPC errorReply 原文透传，App 上屏；
 /// 形态照 FanSetError）。
 enum ThermalSetError: Error, Equatable, Sendable, CustomStringConvertible {

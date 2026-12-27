@@ -37,13 +37,16 @@ public enum Calibration {
     public static let chargeFullReadbackStride = 10
 
     /// chargeFull stay 域读回失配判定（纯函数——读回 vs 期望 {100, 1}）：
-    /// 域值 ≠ 100 ∨ featureState ≠ 1 → true（重写 {100,1}）；键缺席（nil）按
+    /// 域值 ≠ 期望 ∨ featureState ≠ 1 → true（重写 {期望,1}）；键缺席（nil）按
     /// 失配（域文件被删/键被清本身即外部覆写形态，TopoffWriter.read 语义同款）。
     /// 读失败（外层 nil）不进本判定——调用方 fail-open 不重写。
+    /// 0.23.30：`expectedLimit` 缺省 = `Topoff.shutdownLimit`（缺省保既有调用与
+    /// 场景零变化）——热钳在位时期望 = 热钳 limit（chargeFull 相域值被钳到当前
+    /// 电量，读回与重写目标同源跟随），非热钳拍期望恒 100 逐位等价。
     public static func chargeFullReadbackMismatch(
-        limit: Int?, featureState: Int?
+        limit: Int?, featureState: Int?, expectedLimit: Int = Topoff.shutdownLimit
     ) -> Bool {
-        limit != Topoff.shutdownLimit || featureState != 1
+        limit != expectedLimit || featureState != 1
     }
 
     /// 相位（持久化原始值；App 侧同源映射展示词）。

@@ -340,8 +340,11 @@ extension DaemonCore {
                     keepAliveChargingLocked(backend: backend, temperatureC: snapshot.temperatureC, events: &events)
                 } else {
                     // 0.23.3 §4 27 chargeFull stay 拍域读回保活（回读门）——
-                    // 节流读域 + 失配重写，见 calibrationChargeFullReadbackKeepAliveLocked。
-                    calibrationChargeFullReadbackKeepAliveLocked(now: now, events: &events)
+                    // 节流读域 + 失配重写；0.23.30 起先经热钳推进（snapshot 穿透
+                    // ——充电相与 26 保活同入热守卫），见
+                    // calibrationChargeFullReadbackKeepAliveLocked。
+                    calibrationChargeFullReadbackKeepAliveLocked(
+                        snapshot: snapshot, now: now, events: &events)
                 }
             case .hold:
                 if let backend {
@@ -375,7 +378,16 @@ extension DaemonCore {
                 // 0.23.2 §4.3 27 恢复臂：域直写 target（校准期域被推至 100——恢复
                 // 即写回，消「等下拍观测 tick 卫生臂」的盲窗；lastWrittenLimit 回填
                 // 后汇聚点幂等）。写失败不阻断终态（下拍卫生臂幂等重写兜底）。
-                _ = topoffExecuteWriteLocked(limit: policy.upperLimit, now: now, events: &events)
+                // 0.23.30：写经热钳推进（外接按 true——CHIE 刚恢复并回读确认，与
+                // 26 臂「externalConnected: true // CHIE=0x00 回读已确认」同一先例；
+                // 动作期快照的外接位可能仍是 false）：钳在位 → 写钳值（不与热暂停
+                // 对抗）、退出边沿 → 写回目标；均经 topoffWriteThermalAwareLocked
+                // 同步幂等簿记。
+                let thermal = topoffThermalAdvanceLocked(
+                    base: policy.upperLimit, percent: snapshot.percent,
+                    temperatureC: snapshot.temperatureC, externalConnected: true,
+                    events: &events)
+                _ = topoffWriteThermalAwareLocked(limit: thermal.limit, now: now, events: &events)
             }
             let literal = actionTrack.terminateCalibration(CalibrationLiteral.done())
             deleteActionFileLocked(events: &events)
@@ -393,7 +405,12 @@ extension DaemonCore {
             } else {
                 // 0.23.2 §4.3 27 中止臂：域直写 target（同恢复臂——chargeFull/hold
                 // 中止时域在 100，discharge 中止时域亦需回落）。
-                _ = topoffExecuteWriteLocked(limit: policy.upperLimit, now: now, events: &events)
+                // 0.23.30：写经热钳推进（外接按 true——照恢复臂同款先例）。
+                let thermal = topoffThermalAdvanceLocked(
+                    base: policy.upperLimit, percent: snapshot.percent,
+                    temperatureC: snapshot.temperatureC, externalConnected: true,
+                    events: &events)
+                _ = topoffWriteThermalAwareLocked(limit: thermal.limit, now: now, events: &events)
             }
             let literal: String
             if safety {
@@ -427,11 +444,27 @@ extension DaemonCore {
     ///
     /// 节流：每 `Calibration.chargeFullReadbackStride`（N=10）拍读一次域
     /// （tick 30s → 读回节奏 5 min，chargeFull ≤6h → ≤72 次，子进程开销有界；
-    /// 失配才重写 {100,1}——`topoffExecuteWriteLocked` 簿记包装，回填
-    /// lastWrittenLimit）。读失败（外层 nil）fail-open 不重写（照 topoff 读回
-    /// 纪律——防持久读故障下的重写风暴）；hold 相维持零写（浮充语义不变）。
+    /// 失配才重写 {期望,1}——簿记包装，回填 lastWrittenLimit）。读失败（外层 nil）
+    /// fail-open 不重写（照 topoff 读回纪律——防持久读故障下的重写风暴）；hold 相
+    /// 维持零写（浮充语义不变）。
     /// 26 零触及（本 helper 仅 backend == nil 的 27 分支可达——26 走 CHTE 保活）。
-    func calibrationChargeFullReadbackKeepAliveLocked(now: Date, events: inout [LogEvent]) {
+    /// 0.23.30：函数头先经热钳推进（snapshot 参数穿透——充电相同入热守卫，26
+    /// chargeFull 保活 UD-5 的 27 对偶）；**边沿拍显式写**：进入 → 钳值、退出 →
+    /// {100,1}（均经 topoffWriteThermalAwareLocked——钳在位时同步幂等簿记，使
+    /// 下拍路由不对同一目标二次写），且不再推进节流计数（本拍已写，读回让位）；
+    /// 非边沿拍落既有节流读回——失配判定与重写目标都换成 thermal.limit（钳在位
+    /// 时期望 = 钳值，非钳拍 = 100 逐位等价）。
+    func calibrationChargeFullReadbackKeepAliveLocked(
+        snapshot: BatterySnapshot, now: Date, events: inout [LogEvent]
+    ) {
+        let thermal = topoffThermalAdvanceLocked(
+            base: Topoff.shutdownLimit, percent: snapshot.percent,
+            temperatureC: snapshot.temperatureC,
+            externalConnected: snapshot.externalConnected, events: &events)
+        if thermal.edge != nil {
+            _ = topoffWriteThermalAwareLocked(limit: thermal.limit, now: now, events: &events)   // 进入→钳值；退出→{100,1}
+            return
+        }
         calibrationChargeFullReadbackTicks += 1
         guard calibrationChargeFullReadbackTicks % Calibration.chargeFullReadbackStride == 0 else {
             return
@@ -441,13 +474,14 @@ extension DaemonCore {
             return
         }
         guard Calibration.chargeFullReadbackMismatch(
-            limit: readback.limit, featureState: readback.featureState
+            limit: readback.limit, featureState: readback.featureState,
+            expectedLimit: thermal.limit
         ) else {
-            Self.persistLog("校准 chargeFull 域读回（节流拍 #\(calibrationChargeFullReadbackTicks)）：签名一致（域 100 在位）→ 零写")
+            Self.persistLog("校准 chargeFull 域读回（节流拍 #\(calibrationChargeFullReadbackTicks)）：签名一致（域 \(thermal.limit) 在位）→ 零写")
             return
         }
-        Self.persistLog("校准 chargeFull 域读回：失配（limit=\(readback.limit.map(String.init) ?? "缺席") featureState=\(readback.featureState.map(String.init) ?? "缺席") ≠ (100, 1)）→ 重写 {100,1}（回读门闭合——在途 W3 写晚落/外部覆写两序皆覆盖）")
-        _ = topoffExecuteWriteLocked(limit: Topoff.shutdownLimit, now: now, events: &events)
+        Self.persistLog("校准 chargeFull 域读回：失配（limit=\(readback.limit.map(String.init) ?? "缺席") featureState=\(readback.featureState.map(String.init) ?? "缺席") ≠ (\(thermal.limit), 1)）→ 重写 {\(thermal.limit),1}（回读门闭合——在途 W3 写晚落/外部覆写两序皆覆盖）")
+        _ = topoffWriteThermalAwareLocked(limit: thermal.limit, now: now, events: &events)
     }
 
     /// 相位推进副作用（方案 §2.2 次序钉死，失败臂按臂注记）：

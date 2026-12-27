@@ -211,6 +211,30 @@ final class DaemonCore: @unchecked Sendable {
     /// 计数 warn；写成功即清零）。锁内内存态（纯日志面，不持久化）。⚠️ internal：
     /// DaemonCore+Topoff.swift 跨文件访问——executable internal 模块外不可达。
     var topoffWriteFailureStreak = 0
+    /// 0.23.30 macOS 27 充电热钳锁存（结构体定义在 CellarCore TopoffThermalGuard.
+    /// swift；决策全在纯函数，副作用在 DaemonCore+Thermal.swift 助手与
+    /// DaemonCore+Topoff.swift 汇聚路由消费段——扩展不能加存储属性，落核心态）。
+    /// **内存态、不持久化**（照 maintenanceFullChargeState 先例——重启丢失锁存，
+    /// 首拍按当时温度重新判定，仍在暂停阈值以上则重新进入并写钳值）。
+    /// ⚠️ 26 红线（方案 §3.9）：全部读写点位于 `guard sub80Capable`（路由）、
+    /// `modernBackendTerminalLocked`（nil 臂、校准 27 分支）之内——26 上恒为
+    /// 初始态，行为零变化。
+    var thermalClamp = TopoffThermalGuard.State()
+    /// 0.23.30：本拍是否评估过热钳（路由函数首行清零、两个评估点置位）——
+    /// lastAction「暂停中」注词与 doctor 附注的显示门：让位期 / chargingDisabled
+    /// 窗里滞留的锁存不显示（方案 §2.4）。**内存态**；26 上恒 false（评估点全在
+    /// 27 门内）。
+    var thermalClampEvaluatedThisTick = false
+    /// 0.23.30 审核修订 A（code-reviewer P3-2）+ A3 定稿口径：本拍评估点上热钳是否
+    /// **实际生效** = 把守护进程持有的域值压到「无热钳基线」之下——非降级基线 = 目标
+    ///（钳值 ≥ 目标时停充原因是限充而非热钳，不标「暂停中」，26 `ThermalGuard`
+    /// case 1 对偶）；降级稳态基线 = `Topoff.degradedWriteValue(for: 目标)` =
+    /// max(目标, 80)——目标 < 80 时锁存在位即实效（降级稳态本就不执行低于 80 的
+    /// 上限，持有 min(目标, 钳值) 仍是热钳的约束）。消费点 = 观察段 lastAction
+    /// 「暂停中」注词门，App 对账静默经 `isTempPauseAction` 与之同源（降级稳态下
+    /// 静默在本门承重）。只动显示面，锁存与行为面一律不动。**内存态**；26 上恒
+    /// false（评估点全在 27 门内）。
+    var thermalClampEffective = false
     /// 0.20.1 §2.2 心跳 watchdog 的 tick 活性时间戳（**独立小锁**保护——与主状态
     /// 锁无嵌套、无锁序倒置；watchdog 线程只取本锁，主线程持主锁楔死时照常可读）。
     /// 更新点钉在 performTickLocked 入口首行（R2-P1：尾部在 27 观测路径不可达）。
@@ -460,10 +484,21 @@ final class DaemonCore: @unchecked Sendable {
         }
 
         guard let backend else {
-            events.append(LogEvent(
-                category: .control, level: .error,
-                message: "睡眠策略未执行：无控制后端"
-            ))
+            // 0.23.30：按平台分流——27 平台终态（CHTE 键族删除，睡前停充无从执行）
+            // 属预期，降为 info；26 瞬态后端缺席（启动探测失败窗 / 连续失败重建窗）
+            // 保留 error 与原文案一字不改（异常现象须显式化）。0.23.29 起电源回调
+            // 首次真机执行，27 每次睡眠都会走到这里——不分流则 error 刷屏。
+            if modernBackendTerminalLocked {
+                events.append(LogEvent(
+                    category: .control, level: .info,
+                    message: "睡眠策略未执行：无控制后端（27 平台终态——睡前停充无从执行，属预期）"
+                ))
+            } else {
+                events.append(LogEvent(
+                    category: .control, level: .error,
+                    message: "睡眠策略未执行：无控制后端"
+                ))
+            }
             return
         }
         do {

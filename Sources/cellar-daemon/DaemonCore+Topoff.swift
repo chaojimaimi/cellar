@@ -37,6 +37,12 @@ extension DaemonCore {
     func topoffConvergenceRouteLocked(
         now: Date, snapshot: BatterySnapshot, events: inout [LogEvent]
     ) {
+        // 0.23.30：热钳「本拍评估过」与「实际生效」（0.23.30 审核修订 A——显示面
+        // 专用）两标志每拍首行一并清零——置位点全文件恰两处（下方承载分支评估点、
+        // fullOnce 卫生分支评估点，成对置位），消费点 = 观测段 lastAction「暂停中」
+        // 注词门（DaemonCore+Orchestration.swift）。
+        thermalClampEvaluatedThisTick = false
+        thermalClampEffective = false
         let sub80Capable = capabilities?.contains(DaemonXPC.capabilitySub80) == true
         // chargingDisabled 在窗判定（§3.1 汇聚目标派生输入——等价「完全放开」窗口）。
         let chargingDisabledWindowActive = chargingDisabledWindowActiveLocked
@@ -176,7 +182,10 @@ extension DaemonCore {
         defer { persistTopoffHonestyStateLocked(previous: honestyBefore) }
         // 0.20.1 观测性：每 tick 一行持久轨迹（wedge 事件教训——LogEvent 内存环随进程
         // 消失致事后不可溯源；本行落 daemon.log，卡死时最后一行即 wedge 现场）。
-        Self.persistLog("topoff tick：target=\(route.convergenceTarget.map(String.init) ?? "nil") owned=\(route.topoffOwned) percent=\(snapshot.percent) charging=\(snapshot.isCharging) ext=\(snapshot.externalConnected) degraded=\(topoffState.degraded) off=\(topoffState.off) lastWritten=\(topoffState.lastWrittenLimit.map(String.init) ?? "nil") maint=\(maintenanceFullChargeState.active ? 1 : 0) fp=\(maintenanceFullChargeState.fingerprintTicks)")
+        // 0.23.30：行尾追加 thermal= 字段（锁存钳值或 -）。本行在任何子进程之前落盘
+        //（wedge 取证纪律同上）；字段反映**本拍开始时**的锁存态——进入/退出边沿在
+        // 本拍后段才发生，本行不反映。
+        Self.persistLog("topoff tick：target=\(route.convergenceTarget.map(String.init) ?? "nil") owned=\(route.topoffOwned) percent=\(snapshot.percent) charging=\(snapshot.isCharging) ext=\(snapshot.externalConnected) degraded=\(topoffState.degraded) off=\(topoffState.off) lastWritten=\(topoffState.lastWrittenLimit.map(String.init) ?? "nil") maint=\(maintenanceFullChargeState.active ? 1 : 0) fp=\(maintenanceFullChargeState.fingerprintTicks) thermal=\(thermalClamp.active ? String(thermalClamp.clampPercent) : "-")")
         // 0.22.3 §3 失速检测（观测层第二传感器——锚点维护 + stallDue 判定；纯函数
         // Topoff.stallTick 钉面，daemon 只消费）。置于 owned 分支外——!owned 重置
         // 条件全拍生效（mode 关 / 全开窗等非承载拍锚点必清）；校准
@@ -205,6 +214,9 @@ extension DaemonCore {
         // 26 定谳（方案 §4.5）：本函数 `guard sub80Capable` 先行于本守卫——删除为
         // 27-only 变更，26 红线无虞。
         guard let convergenceTarget = route.convergenceTarget else {
+            // 0.23.30：mode 关 → 清热钳锁存（Cellar 停用时关断清理写 100 掌权，不做
+            // 热暂停——26 的 disabled 档同样无执法；锁存滞留会让重启用后按旧钳值钳）。
+            thermalClamp = TopoffThermalGuard.State()
             // 0.23.25 全审 P2-②：mode 关断拍同步清零 maintenance 退让态（臂③语义
             // 在 daemon 结构承接处落位）——否则 off→on 复用期间窗毕域写被退让早退
             // 吞 + banner 残亮（与 0.21.0 §1.4 校准清零先例对称）。
@@ -266,6 +278,32 @@ extension DaemonCore {
             // PendingLocked——撤销在轨编排断言）随断言链退役删除（pending 状态已
             // 不存在）。
             if topoffState.off { topoffState.off = false }
+            // 0.23.30：27 热钳推进（评估点 1/2——承载分支；mode 关臂、校准抑制臂、
+            // 维护充满臂已在此前 return，让位期不评估不推进锁存，在位锁存原样保留）。
+            let thermal = topoffThermalAdvanceLocked(
+                base: convergenceTarget, percent: snapshot.percent,
+                temperatureC: snapshot.temperatureC,
+                externalConnected: snapshot.externalConnected, events: &events)
+            thermalClampEvaluatedThisTick = true
+            thermalClampEffective = TopoffThermalGuard.isEffective(state: thermalClamp, target: convergenceTarget, degraded: topoffState.degraded)
+            let effectiveTarget = thermal.limit
+            // 降级稳态（healTick 稳态臂不随目标重写）——对账形态，不只看边沿：
+            // B6 重申写、任何其它写入方都可能在本拍之前把域值顶离钳值。
+            if topoffState.degraded, !topoffState.healProbeActive {
+                if thermalClamp.active {
+                    if topoffState.lastWrittenLimit != effectiveTarget {
+                        _ = topoffWriteThermalAwareLocked(limit: effectiveTarget, now: now, events: &events)
+                    }
+                } else if case .exit = thermal.edge {
+                    // 退出拍显式边沿写 degradedWriteValue(for: 目标)（降级稳态写值
+                    // 语义不因热钳退出漂移）+ 同步幂等簿记（activeTarget 对齐——
+                    // 否则下拍状态机幂等分支会对同值二次写）。
+                    let steady = Topoff.degradedWriteValue(for: convergenceTarget)
+                    topoffState.violationTicks = 0
+                    topoffState.activeTarget = steady
+                    _ = topoffExecuteWriteLocked(limit: steady, now: now, events: &events)
+                }
+            }
             // 0.22.3 §3 失速拍观测（stallDue → 本拍强制域读回 + persistLog「失速
             // 检测触发」；锚点已在 stallTick 触发拍刷新——30 min 节奏封顶，防每
             // 30s 复读风暴）。
@@ -292,7 +330,7 @@ extension DaemonCore {
             let suppressedLatched = topoffState.suppressionConsecutive
                 >= Topoff.suppressionThreshold
             let violationPredicted = Topoff.isViolationTick(
-                percent: snapshot.percent, target: convergenceTarget,
+                percent: snapshot.percent, target: effectiveTarget,
                 externalConnected: snapshot.externalConnected,
                 isCharging: snapshot.isCharging)
             let periodicDue = Topoff.periodicReadbackDue(
@@ -348,21 +386,28 @@ extension DaemonCore {
                     Self.persistLog("topoff 域读回失败（fail-open——按既有违规计数）")
                 }
             }
-            let plan = topoffState.degraded
+            // 0.23.30：target 实参 = 热钳有效目标（热钳把「交给状态机的目标」换成
+            // effectiveTarget——其余一切原样消费）。
+            var plan = topoffState.degraded
                 ? Topoff.healTick(
-                    state: topoffState, target: convergenceTarget, now: now,
+                    state: topoffState, target: effectiveTarget, now: now,
                     percent: snapshot.percent,
                     externalConnected: snapshot.externalConnected,
                     isCharging: snapshot.isCharging,
                     domainReadback: domainReadback)
                 : Topoff.channelTick(
-                    state: topoffState, target: convergenceTarget, now: now,
+                    state: topoffState, target: effectiveTarget, now: now,
                     percent: snapshot.percent,
                     externalConnected: snapshot.externalConnected,
                     isCharging: snapshot.isCharging,
                     domainReadback: domainReadback)
             let suppressedBefore = topoffState.suppressionConsecutive
                 >= Topoff.suppressionThreshold
+            // 0.23.30：计划经热钳修正后再落状态——钳在位时写值一律换成有效目标、
+            // violationTicks 清零（代理跟随慢是固有时延非失效证据，见 adjust 注）；
+            // 钳不在位逐字段透传。此后 plan.writeLimit 的消费不变。
+            plan = TopoffThermalGuard.adjust(
+                plan: plan, clampActive: thermalClamp.active, limit: effectiveTarget)
             topoffState = plan.state
             // 0.21.3 §1.3 suppressed 锁存边沿（≥2 连续覆写签名命中——UI-100 机制
             // 关闭形态）：LogEvent + persistLog（持久轨迹；wire sub80Mechanism-
@@ -393,6 +438,12 @@ extension DaemonCore {
                     ? "topoff 轻量重申：通知已发（域值未变）"
                     : "topoff 轻量重申：通知发送失败（域值未变——strike 管道 10 min 兜底）")
             }
+            // 0.23.30：进入拍下一拍的无条件重申（App 对账臂先取 status 再读 MCL 的
+            // 交错窄窗压制到一拍；notifyutil 首发失败的二次通知）。状态机本拍没写
+            //（plan.writeLimit == nil）时才补写——避免同拍双写。
+            if thermal.reassert, plan.writeLimit == nil {
+                _ = topoffExecuteWriteLocked(limit: effectiveTarget, now: now, events: &events)
+            }
             return
         }
         // 动作活跃（放电/校准）→ 域写一并静默（维护分支掌权——域值由终态后同拍
@@ -404,9 +455,27 @@ extension DaemonCore {
         // 域承载即全区间常态：编排关 ∧ ≥80 不走关断清理，域随写 target 即「域恢复
         // 滞回」根治面，target 100 场景域随写 100 与旧清理写 100 同值但语义=随写
         // 非退出）。26 平台无此卫生（sub80 门）。
+        // 0.23.30：fullOnce 窗是本函数第二个（也是最后一个）热钳评估点——窗内目标
+        // 100 同样受热钳约束（26 对偶：fullOnce/校准 chargeFull 保活三分支）。
+        // chargingDisabled 日程窗走 else 臂：不评估、不置标志——窗内充到 100 是显式
+        // 意图，滞留在锁存里的热暂停在该窗内不显示（lastAction 门），窗毕回承载
+        // 分支：仍在暂停阈值以上就按锁存继续钳，已降温则退出。
+        let thermal = fullOnceWindowActive
+            ? topoffThermalAdvanceLocked(
+                base: convergenceTarget, percent: snapshot.percent,
+                temperatureC: snapshot.temperatureC,
+                externalConnected: snapshot.externalConnected, events: &events)
+            : (limit: convergenceTarget, edge: nil, reassert: false)
+        if fullOnceWindowActive {
+            thermalClampEvaluatedThisTick = true
+            thermalClampEffective = TopoffThermalGuard.isEffective(state: thermalClamp, target: convergenceTarget, degraded: topoffState.degraded)
+        }
+        let effectiveTarget = thermal.limit
         if topoffState.off { topoffState.off = false }
-        if topoffState.lastWrittenLimit != convergenceTarget {
-            _ = topoffExecuteWriteLocked(limit: convergenceTarget, now: now, events: &events)
+        if topoffState.lastWrittenLimit != effectiveTarget {
+            _ = topoffExecuteWriteLocked(limit: effectiveTarget, now: now, events: &events)
+        } else if thermal.reassert {
+            _ = topoffExecuteWriteLocked(limit: effectiveTarget, now: now, events: &events)
         }
     }
 

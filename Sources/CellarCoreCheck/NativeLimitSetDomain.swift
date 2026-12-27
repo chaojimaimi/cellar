@@ -615,4 +615,43 @@ private func runCompensationSilencedScenarios() throws {
         modeActive: true, fullOnceWindow: false, chargingDisabledWindow: false,
         healProbeActive: false, sub80State: .off),
         "门-6", "sub80State .off（关断清理后）→ 不静默（off 既有行为不变）")
+
+    // MARK: - ⑩ 0.23.30 热暂停豁免（thermalPauseActive 缺省 false——既有行零变化）
+
+    // 静默-热-1：fullOnce 窗 ∧ 热暂停在位 → 静默（既有「窗不静默」行被热暂停翻转
+    // ——窗期望 100 ≠ 钳值，同互搏面）。
+    check(NativeLimitSet.compensationSilenced(
+        modeActive: true, fullOnceWindow: true, chargingDisabledWindow: false,
+        healProbeActive: false, sub80State: .active, thermalPauseActive: true),
+        "静默-热-1", "fullOnce 窗 ∧ 热暂停在位 → 静默（钳值由守护进程独占写——补偿写必与钳值不等）")
+
+    // 静默-热-2：降级稳态（非探针）∧ 热暂停在位 → 静默（既有「degraded 不静默」行
+    // 被翻转——max(目标,80) 会顶掉钳值）；chargingDisabled 窗 ∧ 热暂停在位 → 静默
+    //（防御性覆盖——窗稳态本无钳值可抹）。
+    check(NativeLimitSet.compensationSilenced(
+        modeActive: true, fullOnceWindow: false, chargingDisabledWindow: false,
+        healProbeActive: false, sub80State: .degraded, thermalPauseActive: true),
+        "静默-热-2", "degraded 稳态 ∧ 热暂停在位 → 静默（门-4「不静默」行被热暂停翻转）")
+    check(NativeLimitSet.compensationSilenced(
+        modeActive: true, fullOnceWindow: false, chargingDisabledWindow: true,
+        healProbeActive: false, sub80State: .active, thermalPauseActive: true),
+        "静默-热-2", "chargingDisabled 窗 ∧ 热暂停在位 → 静默（防御性覆盖）")
+
+    // 静默-热-3：mode 关 ∧ thermalPauseActive: true → 仍不静默（mode 关优先——mode
+    // 关时守护进程已清锁存，纯函数面保守处理）；缺省实参下既有各行取值逐一不变。
+    check(!NativeLimitSet.compensationSilenced(
+        modeActive: false, fullOnceWindow: false, chargingDisabledWindow: false,
+        healProbeActive: false, sub80State: .active, thermalPauseActive: true),
+        "静默-热-3", "mode 关 ∧ thermalPauseActive: true → 仍不静默（mode 关门先于热暂停豁免）")
+    // 缺省实参（不传 thermalPauseActive）复钉既有代表行——缺省 false 保源兼容。
+    check(!NativeLimitSet.compensationSilenced(
+        modeActive: true, fullOnceWindow: true, chargingDisabledWindow: false,
+        healProbeActive: false, sub80State: .active)
+        && NativeLimitSet.compensationSilenced(
+        modeActive: true, fullOnceWindow: false, chargingDisabledWindow: false,
+        healProbeActive: false, sub80State: .active)
+        && !NativeLimitSet.compensationSilenced(
+        modeActive: true, fullOnceWindow: false, chargingDisabledWindow: false,
+        healProbeActive: false, sub80State: .degraded),
+        "静默-热-3", "缺省实参：窗不静默 / 域承载静默 / degraded 不静默逐一不变（既有调用零行为差）")
 }

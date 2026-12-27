@@ -255,8 +255,12 @@ func runFullChargeAutoRestoreDomainScenarios() {
             check(body.contains("DischargeAdapterControl.adapterState(client: client)")
                       && body.contains("DischargeAdapterControl.setAdapterEnabled(false, client: client)"),
                   "校27-4", "discharge 相：27 CHIE 保活读改写/回读经 DischargeAdapterControl（maintainDischargeLocked 27 同款——失败 noteControlFailureLocked 自愈计数）")
-            check(body.components(separatedBy: "topoffExecuteWriteLocked(limit: policy.upperLimit, now: now, events: &events)").count - 1 >= 2,
-                  "校27-4", "restoreAndComplete/abort 双臂：27 域直写 target（topoffExecuteWriteLocked 簿记包装——lastWrittenLimit 回填消盲窗）")
+            // 0.23.30 改钉：恢复/中止双臂的域写经热钳推进 + topoffWriteThermalAwareLocked
+            // 簿记包装（旧钉字面 topoffExecuteWriteLocked(limit: policy.upperLimit, …)
+            // 随热钳接线消失——仍回填 lastWrittenLimit 消盲窗，语义不变；外接按 true）。
+            check(body.components(separatedBy: "topoffThermalAdvanceLocked(\n                    base: policy.upperLimit").count - 1 >= 2
+                      && body.components(separatedBy: "topoffWriteThermalAwareLocked(limit: thermal.limit, now: now, events: &events)").count - 1 >= 2,
+                  "校27-4", "restoreAndComplete/abort 双臂：27 域直写 target 经热钳推进 + topoffWriteThermalAwareLocked 簿记包装——lastWrittenLimit 回填消盲窗（热钳在位写钳值、退出写回目标）")
             check(body.contains("enforceLimitChargingLocked(backend: backend, temperatureC: snapshot.temperatureC, events: &events)"),
                   "校27-4", "restoreAndComplete/abort 26 臂：enforceLimitChargingLocked 逐行原样（26 红线——恢复限充语义走 CHTE）")
         } else {

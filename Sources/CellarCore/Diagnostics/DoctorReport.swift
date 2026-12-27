@@ -635,6 +635,22 @@ public enum DoctorReportGenerator {
 
     // MARK: - 检查 13：热暂停配置（Phase 5 v1.5 增补；条件渲染同 9-12）
 
+    /// 热钳（27 充电热保护经限充域通道执行）自该守护进程版本起才具备。
+    ///（0.23.30 审核修订 B：混装窗版本门的单一事实源——CellarCoreCheck 直测消费，
+    /// 故 public 照 VersionOrder 先例；doctor 检查 13 的 27 附注经它分派。）
+    public static let topoffThermalClampSinceVersion = "0.23.30-alpha"
+
+    /// 守护进程是否具备热钳：回包版本 ≥ 0.23.30。sub80 能力字面量旧守护进程
+    ///（0.23.2 起）同样上报，单凭能力字面量会在混装窗（新 CLI/App + 旧守护进程）
+    /// 陈述对方不具备的行为。版本缺席或不可解析 → false（不误陈）。
+    public static func daemonSupportsTopoffThermalClamp(_ version: String?) -> Bool {
+        guard let version else { return false }
+        switch VersionOrder.compare(version, topoffThermalClampSinceVersion) {
+        case .equal, .higher: return true
+        case .lower, .unparseable: return false
+        }
+    }
+
     /// daemon 回读热暂停配置现态 + 是否默认值（UD-6：文案明示与风扇阈值相互独立；
     /// 恢复点 = 暂停点 − 滞回 派生，不单列）。daemon 未运行 → INFO（沿用检查 8
     /// 的安装提示覆盖，本项显式说明读不到配置）；在线但未上报两键 = 旧 daemon
@@ -655,11 +671,28 @@ public enum DoctorReportGenerator {
         }
         let isDefault = thermal.pauseCentiC == ThermalPolicy.default.pauseCentiC
             && thermal.hysteresisCentiC == ThermalPolicy.default.hysteresisCentiC
-        let detail = "热暂停配置：≥"
+        var detail = "热暂停配置：≥"
             + String(format: "%.1f", Double(thermal.pauseCentiC) / 100)
             + "°C 暂停 / 滞回 "
             + String(format: "%.1f", Double(thermal.hysteresisCentiC) / 100)
             + "°C（" + (isDefault ? "默认" : "自定义") + "；与风扇阈值相互独立）"
+        // 0.23.30：27 判别 = daemonStatus.capabilities 含 sub80 ∧ 回包版本 ≥ 热钳
+        // 起始版本（0.23.30 审核修订 B）——能力字面量与守护进程热钳的门（路由里的
+        // sub80Capable）同源，但 sub80 自 0.23.2 起的 27 终态守护进程就上报，热钳
+        // 0.23.30 才有：新 CLI/App + 旧守护进程的混装窗内单凭能力字面量会陈述对方
+        // 不具备的行为，版本门把附注限制在确有该行为的守护进程上（缺席/不可解析
+        // → 不附注，不误陈）。先例 = 检查 15 的 capabilities 消费。
+        // PASS 臂在 27 上追加执行通道附注（状态仍 PASS）；热暂停在位再附注
+        //（isTempPauseAction 与 lastAction 同一判别源——lastAction 写入以「本拍
+        // 评估过」为门，让位期不会误附注）。26 的 detail 逐字不变（零回归）。
+        // daemon 离线时本就落 INFO 臂，无 PASS 附注。
+        if inputs.daemonStatus?.capabilities?.contains(DaemonXPC.capabilitySub80) == true,
+           daemonSupportsTopoffThermalClamp(inputs.daemonStatus?.version) {
+            detail += "；macOS 27 经限充域通道执行（过热时把充电上限钳到当前电量、冷却后恢复目标，生效有分钟级延迟）"
+            if inputs.daemonStatus?.isTempPauseAction == true {
+                detail += "；当前热暂停在位"
+            }
+        }
         return DoctorCheck(name: "热暂停配置", status: .pass, detail: detail)
     }
 

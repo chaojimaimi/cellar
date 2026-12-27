@@ -34,7 +34,7 @@ All other monitoring reads use `AppleSmartBattery` via IOKit and need no privile
 - Enforce a user-configured charge limit with hysteresis (default recovery threshold: limit −2%)
 - Provide a manual battery-calibration cycle ("Charge to Full once" → rest → discharge → restore limit)
 - Provide a manual "Discharge to Limit" action (adapter power-cut until the battery drains to the limit) and an opt-in CHIE hysteresis fallback channel
-- Apply a thermal pause: charging pauses at battery ≥ 40 °C and resumes below 37 °C
+- Apply a thermal pause: charging pauses at battery ≥ 40 °C and resumes below 37 °C (on macOS 27, since 0.23.30-alpha, enforced through the charge-limit domain with a delay of a few minutes; not enforced during system-initiated maintenance charge-to-full / calibration sessions)
 - Detect competing charging tools and refuse or warn on coexistence
 - Check GitHub Releases daily for a newer version via **Sparkle 2** with **EdDSA signature verification** (see "Network surface" below); offer to install it only after the user confirms in the update window
 

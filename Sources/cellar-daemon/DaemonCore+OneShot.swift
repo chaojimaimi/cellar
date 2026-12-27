@@ -309,9 +309,21 @@ extension DaemonCore {
                 if calibrationPhase == .discharge {
                     restoreCalibrationCHIELocked(terminal: "取消", events: &events)
                 }
-                _ = topoffExecuteWriteLocked(
-                    limit: policy.upperLimit, now: Date(), events: &events
-                )
+                // 0.23.30：取消写经热钳推进（percent/温度取 try? monitor.snapshot()
+                // ——同函数 26 臂先例；外接按 true——照恢复/中止臂「CHIE 回读已
+                // 确认」先例）：钳在位 → 写钳值、退出边沿 → 写回目标。快照失败 →
+                // 照现行直接写 policy.upperLimit（下拍路由兜底）。
+                if let cancelSnapshot = try? monitor.snapshot() {
+                    let thermal = topoffThermalAdvanceLocked(
+                        base: policy.upperLimit, percent: cancelSnapshot.percent,
+                        temperatureC: cancelSnapshot.temperatureC, externalConnected: true,
+                        events: &events)
+                    _ = topoffWriteThermalAwareLocked(limit: thermal.limit, now: Date(), events: &events)
+                } else {
+                    _ = topoffExecuteWriteLocked(
+                        limit: policy.upperLimit, now: Date(), events: &events
+                    )
+                }
             } else {
                 events.append(LogEvent(
                     category: .control, level: .warn,

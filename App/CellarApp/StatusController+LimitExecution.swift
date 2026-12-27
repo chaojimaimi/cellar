@@ -117,12 +117,15 @@ extension StatusController {
             fullOnceWindow: status.fullOnceWindowActive == true,
             chargingDisabledWindow: status.chargingDisabledWindowActive == true,
             healProbeActive: status.sub80HealProbeActive == true,
-            sub80State: status.sub80State
+            sub80State: status.sub80State,
+            // 0.23.30：热暂停在位 → 静默（同一份新鲜 status，与静默门其余实参
+            // 同源——钳值由守护进程独占写，补偿写必与钳值不等）。
+            thermalPauseActive: status.isTempPauseAction
         ) {
             // 首次静默打一条 os_log 说明（会话级——稳态静默不刷日志）。
             if !compensationSilenceLogged {
                 compensationSilenceLogged = true
-                Self.log.info("关断残留对账静默：域承载态/自愈探针期不对账属预期（0.23.1 宽读钉死——域写值直接执法全区间，补偿写 100 即互搏；degraded 稳态防线保留）")
+                Self.log.info("关断残留对账静默：域承载态/自愈探针期不对账属预期（0.23.1 宽读钉死——域写值直接执法全区间，补偿写 100 即互搏；degraded 稳态防线保留）；热暂停在位时域值由守护进程独占写钳值，同样不对账")
             }
             return
         }

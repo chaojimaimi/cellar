@@ -147,6 +147,17 @@ extension DaemonCore {
         // **0.23.2**：窗自动恢复臂清窗后本拍路由即收敛 target（fullOnceWindow 已
         // false——同拍回落，零嵌套 tick）。
         topoffConvergenceRouteLocked(now: now, snapshot: snapshot, events: &events)
+        // 0.23.30：27 热钳在位 → enforce:tempPause（26 守卫同款字面量；终态锁存优先）。
+        // 门 = 本拍评估过 ∧ 热钳实际生效（把持有值压到无热钳基线之下——非降级基线
+        // = 目标，限充本身停充时不标，26 case 1 对偶；降级稳态基线 = max(目标, 80)，
+        // 目标 < 80 时锁存在位即实效；0.23.30 审核修订 A / A3——只动显示门，锁存
+        // 保留）∧ 无在轨动作：让位期 / chargingDisabled 窗里滞留的锁存不显示。
+        // **降级稳态下 App 对账静默在本门承重**：isTempPauseAction 同源，静默门让
+        // App 期望表（降级 → max(目标, 80)）不与热钳持有的 min(目标, 钳值) 互搏。
+        // 每拍 sampleAndPublishLocked 先重构 lastStatus 再写本值，不会冻结（0.23.5 直写教训不适用）。
+        if thermalClampEvaluatedThisTick, thermalClampEffective, !actionTrack.isActive {
+            lastStatus?.lastAction = actionTrack.effectiveLastAction("enforce:tempPause")
+        }
     }
 
     // MARK: - setOrchestration XPC（冻结偏好写入保活——wire 兼容面）

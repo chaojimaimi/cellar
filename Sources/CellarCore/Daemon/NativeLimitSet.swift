@@ -66,14 +66,31 @@ public enum NativeLimitSet {
     ///   静默，恒走原对账）。
     /// - mode 关 / 两窗在位：期望恒 100（放开语义），无互搏面——不静默（W4-now
     ///   即时变体语义保留）。
+    /// **0.23.30 热暂停豁免**：`thermalPauseActive`（缺省 false——既有调用与
+    /// NativeLimitSetDomain 全部既有行零变化）= daemon lastAction ==
+    /// enforce:tempPause（isTempPauseAction 同一判别源）。热暂停在位时限充域由
+    /// 守护进程独占写（钳值），App 期望表（窗 → 100、降级 → max(目标,80)）与
+    /// 钳值必然不等，不豁免则 30 s 内把钳值抹掉。置于 mode 门之后、两窗判定
+    /// 之前：mode 关优先于热暂停（mode 关时守护进程已清锁存，纯函数面保守处理）；
+    /// 热暂停翻转既有两窗「不静默」行（窗期望 100 ≠ 钳值，同互搏面）。校准
+    /// chargeFull 相的钳值不受此影响：动作期 sub80State 仍为 .active，App 本就
+    /// 静默。热暂停退出后守护进程写回的值与 App 期望表逐行相同（窗 → 100、降级
+    /// → max(目标,80)、承载态 → 本就静默），对账自然恢复一致。降级行的静默依赖
+    /// **锁存在位**（非钳值 < 目标）：守护进程 `isEffective(…, degraded: true)` 以
+    /// max(目标, 80) 为基线，目标 < 80 时锁存在位即上报热暂停，保证守护进程持有
+    /// min(目标, 钳值) 期间 App 不补偿写（A3 定稿口径——降级稳态本就不执行低于
+    /// 80 的上限，持有钳值比稳态值更有保护意义）。
     public static func compensationSilenced(
         modeActive: Bool,
         fullOnceWindow: Bool,
         chargingDisabledWindow: Bool,
         healProbeActive: Bool,
-        sub80State: Sub80State?
+        sub80State: Sub80State?,
+        thermalPauseActive: Bool = false
     ) -> Bool {
         guard modeActive else { return false }
+        // 0.23.30：热暂停在位 → 静默（钳值独占写——补偿写必与钳值不等，互搏面）。
+        if thermalPauseActive { return true }
         // 两窗在位 = 显式放开意图（期望恒 100 与域随写 100 同值——无互搏面）。
         guard !fullOnceWindow, !chargingDisabledWindow else { return false }
         // F2 override：探针观察窗让位（先于域承载判定——探针只在 degraded 态，
